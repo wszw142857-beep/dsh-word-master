@@ -244,12 +244,17 @@ def check_heading_jumps(blocks, max_jumps: int = 0) -> list[dict]:
     return findings
 
 
-def sections_of(blocks, max_level: int = 2) -> list[dict]:
+def sections_of(blocks, max_level: int = 2, skip_first_h1: bool = True) -> list[dict]:
     """按 1..max_level 级标题切节，返回 [{level, title, line, body: [block]}]。
 
     `max_level` 默认 2（只按 1、2 级切）。3 级及以下标题**不进 body**：它们是
     结构，不是句子。早期把 h3 收进 body，导致"结果与分析"的首句被取成子标题、
     进而误报节首句。
+
+    `skip_first_h1` 默认 True：**第一个 1 级标题是文档主标题，不是一节**。
+    文档通常是 `# 标题` + `## 章节` 的结构，"标题"本身没有正文、也不该被要求
+    「为了……总起"。早期不跳过它，于是"节首句"检查会对着文档大标题报 P1，
+    而那条建议对标题毫无意义。
 
     ⚠ 两个提取器给出的 `level` 必须同构（Markdown 的 `#`=1 / `##`=2，
     docx 的 Title=1 / Heading N=N+1）。见 `draft_model.docx_heading_level`：
@@ -257,12 +262,23 @@ def sections_of(blocks, max_level: int = 2) -> list[dict]:
     """
     sections = []
     current = None
+    seen_h1 = False
     for block in blocks:
         if block["kind"] == "heading" and block.get("level") is not None and block["level"] <= max_level:
+            level = block["level"]
+            is_doc_title = skip_first_h1 and level == 1 and not seen_h1
+            if level == 1:
+                seen_h1 = True
+            if is_doc_title:
+                # 文档主标题：结束上一节，但它自己不是一节
+                if current is not None:
+                    sections.append(current)
+                    current = None
+                continue
             if current is not None:
                 sections.append(current)
             current = {
-                "level": block["level"],
+                "level": level,
                 "title": block["text"],
                 "line": block["line"],
                 "body": [],

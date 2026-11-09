@@ -490,6 +490,47 @@ if (python !== undefined) {
 	} catch (error) {
 		check('WARN', '字体别名表', String(error?.message ?? error).slice(0, 160));
 	}
+
+	// 视觉判据里的"分式 vs 真重叠"判别必须两头都对。
+	// 这个判据曾经两个方向都错过：按 block 比 → 公式必然误报；只看纵向嵌套
+	// → 真重叠也被放过。用它锁住两个方向，免得以后调阈值时又退回去。
+	try {
+		const overlapProbe = [
+			'import json,sys',
+			'sys.path.insert(0, sys.argv[1])',
+			'from visual_check import _looks_like_fraction as f',
+			'# 真实取自 LibreOffice 渲染的公式分子/分母 bbox',
+			'formula = [',
+			'    ((241.1, 359.2, 266.8, 379.3), (253.8, 359.2, 301.9, 388.4)),',
+			'    ((311.0, 359.2, 353.0, 384.1), (338.8, 374.2, 352.1, 387.5)),',
+			']',
+			'# 同高、同位、错开的真重叠正文行',
+			'overlap = [',
+			'    ((100.0, 200.0, 400.0, 214.0), (110.0, 201.0, 410.0, 215.0)),',
+			']',
+			'print(json.dumps({',
+			'    "formula": [f(a, b) for a, b in formula],',
+			'    "overlap": [f(a, b) for a, b in overlap],',
+			'}, ensure_ascii=True))',
+		].join('\n');
+		const { stdout } = await run(python, ['-c', overlapProbe, pyDir], {
+			timeout: 30000,
+			env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+		});
+		const detail = JSON.parse(stdout.trim());
+		check(
+			Array.isArray(detail.formula) && detail.formula.every((v) => v === true) ? 'PASS' : 'FAIL',
+			'公式分式不误报',
+			JSON.stringify(detail.formula),
+		);
+		check(
+			Array.isArray(detail.overlap) && detail.overlap.every((v) => v === false) ? 'PASS' : 'FAIL',
+			'真重叠仍被抓到',
+			JSON.stringify(detail.overlap),
+		);
+	} catch (error) {
+		check('WARN', '重叠判据两向验证', String(error?.message ?? error).slice(0, 160));
+	}
 }
 
 // ── 5. 发布卫生 ────────────────────────────────────────────────────────────

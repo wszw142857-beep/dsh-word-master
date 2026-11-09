@@ -186,28 +186,109 @@ def check_line_spacing(page, page_index: int, min_ratio: float) -> list[dict]:
 
 
 def check_overlap(page, page_index: int) -> list[dict]:
-    """H3：两个文本块 bbox 相交（排除同块内行）。"""
+    """H3：两行文字 bbox 相交。
+
+    为什么要比「行」而不是「块」
+    ---------------------------
+    早期按 PyMuPDF 的 block 比较，结果**公式必然误报**：一个 OMML 公式在 PDF
+    里会被拆成多个 block/line（分子、分母、上下标、根号各成一块），它们的 bbox
+    天然互相包含。肉眼看着完全正常，判据却报"两段文字重叠 13×20pt"——把真问题
+    淹在假警报里，比不报更糟。
+
+    怎么区分"真重叠"与"公式内部结构"
+    --------------------------------
+    逐行比较，并按三条规则排除：
+
+    1. **纵向溢叠不到较矮行的一半** → 相邻行的正常包围盒溢叠，跳过；
+    2. **水平几乎完全包含**（≥90%）→ 上下标/根号的典型形态，跳过；
+    3. **`_looks_like_fraction`**：一行的纵向中心落在另一行的行盒内、且两行
+       水平范围有明显交叠 → 分式（分子在分数线之上、分母在之下，y 相交是设计
+       如此）。真重叠是"两段正文挤到同一位置"，排版引擎不会把正文行排成
+       这种上下嵌套。
+
+    剩下还相交的，才是真的两段文字叠在一起。
+    """
     findings = []
-    blocks = [b for b in _blocks_of(page) if b["bbox"]]
-    for i, a in enumerate(blocks):
-        for b in blocks[i + 1 :]:
+    lines = []
+    for block in _blocks_of(page):
+        if not block["bbox"]:
+            continue
+        for line in block["lines"]:
+            if line.get("bbox"):
+                lines.append({"bbox": line["bbox"], "text": line.get("text", "")})
+
+    for i, a in enumerate(lines):
+        for b in lines[i + 1:]:
             ax0, ay0, ax1, ay1 = a["bbox"]
             bx0, by0, bx1, by1 = b["bbox"]
             ox = min(ax1, bx1) - max(ax0, bx0)
             oy = min(ay1, by1) - max(ay0, by0)
-            if ox > 6 and oy > 6:
-                findings.append(
-                    {
-                        "id": "text-overlap",
-                        "severity": "P0",
-                        "page": page_index + 1,
-                        "message": "两段文字在渲染后重叠",
-                        "snippet": (a["lines"][0]["text"][:20] + " ‖ " + b["lines"][0]["text"][:20]),
-                        "detail": f"重叠 {ox:.1f}×{oy:.1f}pt",
-                    }
-                )
-                return findings
+            if ox <= 6 or oy <= 6:
+                continue
+
+            height_a = max(ay1 - ay0, 1.0)
+            height_b = max(by1 - by0, 1.0)
+            width_a = max(ax1 - ax0, 1.0)
+            width_b = max(bx1 - bx0, 1.0)
+
+            # 1) 纵向溢叠太少 = 相邻行
+            if oy < min(height_a, height_b) * 0.5:
+                continue
+            # 2) 几乎完全包含 = 上下标 / 根号
+            if ox > min(width_a, width_b) * 0.9 and oy > min(height_a, height_b) * 0.9:
+                continue
+            # 3) 分式结构（分子分母上下嵌套）
+            if _looks_like_fraction(a["bbox"], b["bbox"]):
+                continue
+
+            findings.append(
+                {
+                    "id": "text-overlap",
+                    "severity": "P0",
+                    "page": page_index + 1,
+                    "message": "两行文字在渲染后重叠",
+                    "snippet": (a["text"][:20] + " ‖ " + b["text"][:20]),
+                    "detail": f"重叠 {ox:.1f}×{oy:.1f}pt",
+                }
+            )
+            return findings
     return findings
+
+
+def _looks_like_fraction(bbox_a: tuple, bbox_b: tuple) -> bool:
+    """判断两行是否是同一个分式的分子/分母。
+
+    形态特征（三条必须同时成立，缺一条就按真重叠处理）：
+    1. 两行水平方向有**明显**交叠（≥30%）—— 同一公式的左右范围；
+    2. **高度差异明显**：其中一行至多是另一行高度的 0.75 倍。分式里分子分母
+       各自是单行文本、中间夹着分数线，两者高度天然不同；而真重叠的两行正文
+       高度几乎一样；
+    3. 一行的纵向中心落在另一行的纵向范围内（上下嵌套，不是并排）。
+
+    关键在于第 2 条。早期版本只看"嵌套"就放过，结果**真的重叠也被当成分式**——
+    两段正文挤在一起时，一行中心当然也落在另一行里。高度差是唯一能区分
+    "分式"（两个不同高度的文本片段）与"重叠"（两个同高的正文行）的判据。
+    """
+    ax0, ay0, ax1, ay1 = bbox_a
+    bx0, by0, bx1, by1 = bbox_b
+
+    # 1) 水平交叠占比足够
+    overlap_x = min(ax1, bx1) - max(ax0, bx0)
+    width = min(ax1 - ax0, bx1 - bx0)
+    if width <= 0 or overlap_x / width < 0.3:
+        return False
+
+    # 2) 高度必须明显不同（分式的核心特征）
+    height_a = max(ay1 - ay0, 1.0)
+    height_b = max(by1 - by0, 1.0)
+    ratio = min(height_a, height_b) / max(height_a, height_b)
+    if ratio >= 0.75:
+        return False
+
+    # 3) 纵向嵌套：一行中心落在另一行范围内
+    center_a = (ay0 + ay1) / 2
+    center_b = (by0 + by1) / 2
+    return (by0 <= center_a <= by1) or (ay0 <= center_b <= ay1)
 
 
 def check_orphan_heading(page, page_index: int, bottom_ratio: float) -> list[dict]:
