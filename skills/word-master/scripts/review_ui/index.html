@@ -8,10 +8,29 @@
 </head>
 <body>
     <div id="app">
-        <!-- 左：段落目录 -->
+        <!-- 左：段落目录 + 页预览 -->
         <div id="panel-left">
             <div class="panel-header">段落</div>
             <div id="outline"></div>
+            <div id="page-preview">
+                <div class="preview-head">
+                    <span class="section-label">排版预览</span>
+                    <span id="page-counter" class="preview-counter">—</span>
+                    <button id="btn-refresh-pages" class="preview-btn" type="button" title="重新读取渲染页">刷新</button>
+                </div>
+                <div id="page-strip" class="page-strip">
+                    <div id="page-placeholder" class="preview-empty">载入中…</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 页面查看遮罩：点缩略图放大看 -->
+        <div id="page-viewer" style="display:none;">
+            <div id="page-viewer-bar">
+                <span id="page-viewer-label"></span>
+                <button id="page-viewer-close" type="button">关闭</button>
+            </div>
+            <img id="page-image" alt="页面预览">
         </div>
 
         <!-- 中：正文画布 -->

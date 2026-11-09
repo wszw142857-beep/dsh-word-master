@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -52,6 +53,35 @@ RESULT_NAME = "review-result.json"
 NOTES_NAME = "review-notes.json"
 UI_DIR = Path(__file__).resolve().parent / "review_ui"
 CATALOGS_NAME = "catalogs.json"
+
+
+def normalize_for_match(text: str) -> str:
+    """把 Markdown / PDF 文本归一化成"读者看到的字"，用于跨源文本匹配。
+
+    PDF 里没有 `**`、`$`、反引号、`![...]()` 这些标记，直接用草稿原文去 PDF
+    里找必然失败。两侧都走同一个归一化，才能比得起来。
+
+    做的变换（按顺序）：
+    1. 图片语法 `![alt](src)` → 只留 alt（PDF 里图的位置没有文字）
+    2. 行内公式 `$...$` → 去掉（PDF 里渲染成符号，文字提取常丢字）
+    3. 块级公式 `$$...$$` → 去掉
+    4. 粗体/斜体/行内代码标记 → 去符号留内容
+    5. 标题的 `#` → 去掉
+    6. 列表标记 `- ` / `1. ` → 去掉
+    7. 脚注引用 `[^x]` → 去掉
+    8. 全部空白 → 去掉
+    """
+    text = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"\$\$.*?\$\$", "", text, flags=re.DOTALL)
+    text = re.sub(r"\$[^$]*\$", "", text)
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    text = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"\1", text)
+    text = re.sub(r"`(.+?)`", r"\1", text)
+    text = re.sub(r"^\s{0,3}#{1,6}\s*", "", text)
+    text = re.sub(r"^\s*[-*]\s+", "", text)
+    text = re.sub(r"^\s*\d+[.)]\s+", "", text)
+    text = re.sub(r"\[\^[^\]]+\]", "", text)
+    return re.sub(r"\s+", "", text)
 
 
 def load_catalogs() -> dict:
@@ -322,6 +352,120 @@ def build_app(project: Path, state: dict):
                 "verdict": result["verdict"],
                 "counts": result["counts"],
                 "mtime": draft_mtime(),
+            }
+        )
+
+    @app.route("/api/pages")
+    def pages():
+        """渲染页清单：让审阅者能边看真实排版边改字。
+
+        为什么要有这个
+        --------------
+        审阅界面此前只有 Markdown 三栏：用户改的是文字，但看不到文字最终排成
+        什么样。字体回退、表格错位、标题孤行这些**只有看图才能发现**的问题，
+        在纯文本界面里永远不会被发现，而它们正是交付时最常被打回的原因。
+
+        返回 `availability` 说明三种状态，前端据此给不同提示：
+        - `ok`：有渲染页，可正常预览；
+        - `no-render`：还没跑过 word_render；
+        - `no-libreoffice`：环境缺 LibreOffice，渲染闸门跳过。
+        """
+        render_dir = project / "render"
+        pages_dir = render_dir / "pages"
+        shots = sorted(pages_dir.glob("*.png")) if pages_dir.is_dir() else []
+        pdf = render_dir / "output.pdf"
+
+        payload = {
+            "ok": True,
+            "availability": "ok" if shots else "no-render",
+            "count": len(shots),
+            "pdf": str(pdf) if pdf.is_file() else None,
+            "pages": [
+                {
+                    "index": index + 1,
+                    "name": shot.name,
+                    "url": f"/render/pages/{shot.name}",
+                    "size": shot.stat().st_size,
+                    "mtime": shot.stat().st_mtime,
+                }
+                for index, shot in enumerate(shots)
+            ],
+        }
+        if not shots:
+            payload["hint"] = "跑一次 word_render 就能在这里看到逐页排版预览。"
+        return jsonify(payload)
+
+    @app.route("/render/pages/<path:name>")
+    def render_page(name: str):
+        """服务渲染出的 PNG。
+
+        只允许 `render/pages/` 下的 `.png`：路径穿越（`../`）会被
+        `send_from_directory` 拒绝，扩展名再收一次口，避免把项目里其他文件
+        意外暴露到本地 HTTP 上。
+        """
+        if not name.lower().endswith(".png"):
+            return jsonify({"ok": False, "error": "只提供 PNG"}), 404
+        pages_dir = project / "render" / "pages"
+        if not pages_dir.is_dir():
+            return jsonify({"ok": False, "error": "还没有渲染产物"}), 404
+        return send_from_directory(str(pages_dir), name, max_age=0)
+
+    @app.route("/api/page-map")
+    def page_map():
+        """把段落映射到页码，供"点段落跳到对应页"用。
+
+        判据是**文本匹配**，但要先剥掉 Markdown 标记 —— PDF 里没有 `**`、`$`、
+        反引号这些符号，直接用 draft.md 原文去 PDF 里找必然找不到（踩过：正文
+        段落全部映射失败）。所以两侧都按"读者看到的字"归一化后再比。
+
+        匹配用前 20 字做子串。PDF 的换行会切碎长段落，取太短会误命中（短句在
+        多页重复），取太长又容易跨行失配。20 字是实测较稳的值。匹配不到就返回
+        None —— 宁可没有页码，也不要指错页。
+        """
+        blocks = current_blocks()
+        mapping: dict[int, int | None] = {}
+        pdf = project / "render" / "output.pdf"
+        if not pdf.is_file():
+            return jsonify({"ok": False, "error": "没有 PDF，先跑 word_render"})
+
+        try:
+            import fitz  # PyMuPDF
+        except ImportError:
+            try:
+                import pymupdf as fitz  # 新版包名
+            except ImportError:
+                return jsonify({"ok": False, "error": "缺 PyMuPDF，无法定位页码"})
+
+        try:
+            document = fitz.open(str(pdf))
+            page_texts = [normalize_for_match(page.get_text()) for page in document]
+        except Exception as exc:  # noqa: BLE001 - PDF 损坏时给明确说明
+            return jsonify({"ok": False, "error": f"读取 PDF 失败：{str(exc)[:120]}"})
+
+        for block in blocks:
+            text = normalize_for_match(block.get("text") or "")
+            if len(text) < 8:
+                mapping[block["line"]] = None
+                continue
+            # 逐段尝试更短的窗口，直到命中：长段落可能被分页切在中间
+            page_hit = None
+            for width in (20, 16, 12):
+                if len(text) < width:
+                    continue
+                needle = text[:width]
+                page_hit = next(
+                    (index + 1 for index, page_text in enumerate(page_texts) if needle in page_text),
+                    None,
+                )
+                if page_hit is not None:
+                    break
+            mapping[block["line"]] = page_hit
+
+        return jsonify(
+            {
+                "ok": True,
+                "pages": len(page_texts),
+                "mapping": {str(line): page for line, page in mapping.items()},
             }
         )
 

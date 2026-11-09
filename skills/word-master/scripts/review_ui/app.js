@@ -25,6 +25,9 @@ const state = {
     mtime: null,        // 上次渲染时的 draft.md mtime
     pollTimer: null,
     driftPending: false,
+    pages: [],          // 渲染页 [{index, name, url}]
+    pagesAvailability: 'no-render',
+    pageMap: {},        // 段落行号 → 页码
 };
 
 const POLL_MS = 2000;  // 对齐 ppt-master svg_editor 的轮询节奏
@@ -115,6 +118,94 @@ function renderOutline() {
         item.title = b.text;
         item.addEventListener('click', () => selectBlock(b.line, true));
         box.appendChild(item);
+    }
+}
+
+// ── 左栏下半：排版预览 ────────────────────────────────────────────────────
+//
+// 为什么要这块
+// ------------
+// 审阅界面原来只有 Markdown 文本：用户改的是字，看不到字最终排成什么样。而
+// 字体回退、表格错位、标题孤行这些**只有看图才发现**的问题恰恰是交付时最常
+// 被打回的原因。这里把 word_render 出的逐页 PNG 挂进左栏，点缩略图能放大，
+// 选中的段落若能定位到页码，对应页会自动高亮。
+
+function renderPageStrip() {
+    const strip = document.getElementById('page-strip');
+    const counter = document.getElementById('page-counter');
+    strip.innerHTML = '';
+
+    const pages = state.pages || [];
+    if (pages.length === 0) {
+        counter.textContent = '—';
+        const hint = el(
+            'div',
+            'preview-empty',
+            state.pagesAvailability === 'no-libreoffice'
+                ? '本机没有 LibreOffice，无法出页预览。'
+                : '还没有渲染页。跑一次 word_render 就能在这里看到逐页排版。',
+        );
+        strip.appendChild(hint);
+        return;
+    }
+
+    counter.textContent = `${pages.length} 页`;
+    for (const page of pages) {
+        const card = el('button', 'page-thumb');
+        card.type = 'button';
+        const img = document.createElement('img');
+        img.src = page.url;
+        img.alt = `第 ${page.index} 页`;
+        img.loading = 'lazy';
+        card.appendChild(img);
+        card.appendChild(el('span', 'page-thumb-label', String(page.index)));
+        card.addEventListener('click', () => openPageViewer(page.index));
+        card.dataset.page = String(page.index);
+        strip.appendChild(card);
+    }
+    highlightPageForSelection();
+}
+
+function openPageViewer(index) {
+    const pages = state.pages || [];
+    const page = pages.find((p) => p.index === index);
+    if (!page) return;
+    const viewer = document.getElementById('page-viewer');
+    document.getElementById('page-image').src = page.url;
+    document.getElementById('page-viewer-label').textContent = `第 ${index} 页 / 共 ${pages.length} 页`;
+    viewer.style.display = 'flex';
+}
+
+function closePageViewer() {
+    document.getElementById('page-viewer').style.display = 'none';
+}
+
+/** 选中段落所在的页高亮出来（定位不到就全部取消高亮）。 */
+function highlightPageForSelection() {
+    for (const node of document.querySelectorAll('.page-thumb')) node.classList.remove('active');
+    const line = state.selected ? state.selected.line : null;
+    if (line == null) return;
+    const pageIndex = (state.pageMap || {})[String(line)];
+    if (!pageIndex) return;
+    const node = document.querySelector(`.page-thumb[data-page="${pageIndex}"]`);
+    if (node) node.classList.add('active');
+}
+
+async function loadPages() {
+    try {
+        const data = await fetch('/api/pages').then((r) => r.json());
+        state.pages = Array.isArray(data.pages) ? data.pages : [];
+        state.pagesAvailability = data.availability || 'no-render';
+        renderPageStrip();
+        if (state.pages.length > 0) {
+            const map = await fetch('/api/page-map').then((r) => r.json()).catch(() => null);
+            state.pageMap = (map && map.mapping) || {};
+            highlightPageForSelection();
+        }
+    } catch {
+        state.pages = [];
+        state.pagesAvailability = 'no-render';
+        renderPageStrip();
     }
 }
 
@@ -217,6 +308,7 @@ function selectBlock(line, scroll) {
     renderOutline();
     renderSelectionPanel(line);
     updateNavLabel();
+    highlightPageForSelection();
 
     if (scroll) {
         const node = document.querySelector(`.block[data-line="${line}"]`);
@@ -660,6 +752,20 @@ document.getElementById('nav-top').addEventListener('click', () => {
 });
 document.getElementById('nav-issue').addEventListener('click', jumpNextIssue);
 
+// 页预览：刷新与关闭
+document.getElementById('btn-refresh-pages').addEventListener('click', async () => {
+    await loadPages();
+    toast(state.pages.length > 0 ? `已载入 ${state.pages.length} 页` : '还没有渲染页');
+});
+document.getElementById('page-viewer-close').addEventListener('click', closePageViewer);
+document.getElementById('page-viewer').addEventListener('click', (event) => {
+    // 点空白处也关闭，但点图片不关
+    if (event.target.id === 'page-viewer') closePageViewer();
+});
+document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') closePageViewer();
+});
+
 document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
@@ -675,6 +781,8 @@ document.addEventListener('keydown', (e) => {
     await loadDecisions();
     state.originalDecisions = [...state.decisions];
     await loadCheck();
+    // 排版预览与正文检查并行拉，缺渲染页时不影响主流程
+    await loadPages();
 
     // 自动选中第一个有 P0 的段落，让用户一进来就知道从哪开始
     const firstP0 = state.issues.find((i) => i.severity === 'P0' && i.line != null);

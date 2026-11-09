@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,6 +51,37 @@ def spec_path(project: Path) -> Path:
     return project / SPEC_NAME
 
 
+def parse_sections(raw: list[str] | None, comma: str | None) -> list[str]:
+    """把 --sections 的两种写法都接受：可重复传入，或用逗号分隔。
+
+    为什么必须有这个参数
+    --------------------
+    `check_sections_present` 会按 `spec.sections` 查"规格要求的章节是否存在"，
+    这是宣传的三项 P0 之一。但此前 `spec.py init` 根本没有写 `sections` 的通道，
+    只能手改 JSON —— 于是这条 P0 在正常流程里永远触发不了，等于死代码。规格
+    冻结是流水线第一道闸门，章节结构恰恰是它最该锁住的东西。
+
+    用法：
+        --sections 引言 --sections 方法 --sections 结果
+        --sections "引言,方法,结果"
+    中英文逗号与分号都认。空项与重复项去掉，保持首次出现的顺序。
+    """
+    items: list[str] = []
+    for chunk in raw or []:
+        for part in re.split(r"[,，;；]", chunk):
+            name = part.strip()
+            if name == "" or name in items:
+                continue
+            items.append(name)
+    if comma:
+        for part in re.split(r"[,，;；]", comma):
+            name = part.strip()
+            if name == "" or name in items:
+                continue
+            items.append(name)
+    return items
+
+
 def build_draft(title: str, audience: str, length: int, tone: str) -> dict:
     """生成一份未冻结的规格草稿。"""
     return {
@@ -72,6 +104,12 @@ def freeze(payload: dict, preferences: dict) -> dict:
     ⚠ 已有 `formattingSnapshot` 时**不覆盖** —— 那是 `template apply` 写进来的
     模板版式，优先级高于偏好。早期版本无条件用偏好覆盖，导致"套了模板却没用上"
     （构建仍按偏好的宋体小四走）。规则：模板 > 偏好 > 内置默认。
+
+    快照分两份：
+    - `formattingSnapshot`：旧的扁平六键视图，兼容既有脚本与模板；
+    - `styleSnapshot`：完整样式层（fonts / paragraphs / tables / textStyles /
+      document）。缺了它，冻结后再改 `word_style` 会"改了不生效"——用户以为
+      是 bug，其实是快照在起作用。两份都写，语义才完整。
     """
     frozen = dict(payload)
     frozen["frozen"] = True
@@ -88,6 +126,27 @@ def freeze(payload: dict, preferences: dict) -> dict:
     else:
         frozen["formattingSnapshot"] = formatting_of(preferences)
         frozen["formattingSource"] = "preferences"
+
+    # 完整样式快照：模板已写好的部分优先
+    from wm_styles import resolve_styles
+
+    resolved = resolve_styles(preferences, {"formattingSnapshot": frozen["formattingSnapshot"]})
+    style_snapshot = {
+        "baseSizePt": resolved["baseSizePt"],
+        "fonts": resolved["fonts"],
+        "paragraphs": resolved["paragraphs"],
+        "tables": resolved["tables"],
+        "textStyles": resolved["textStyles"],
+        "document": resolved["document"],
+    }
+    template_styles = frozen.get("templateStyles")
+    if isinstance(template_styles, dict):
+        for key, value in template_styles.items():
+            if isinstance(value, dict) and isinstance(style_snapshot.get(key), dict):
+                style_snapshot[key] = {**style_snapshot[key], **value}
+            else:
+                style_snapshot[key] = value
+    frozen["styleSnapshot"] = style_snapshot
 
     if not isinstance(frozen.get("gate"), dict):
         frozen["gate"] = dict(DEFAULT_GATE)
@@ -111,6 +170,14 @@ def main(argv: list[str] | None = None) -> int:
     init_p.add_argument("--length", type=int, default=3000)
     init_p.add_argument("--tone", default="正式、克制")
     init_p.add_argument("--genre", default="")
+    init_p.add_argument(
+        "--sections",
+        action="append",
+        default=None,
+        metavar="章节名",
+        help="章节结构，可重复传入或逗号分隔。冻结后质检门会按它查缺章节（P0）。",
+    )
+    init_p.add_argument("--min-sections", type=int, default=None, help="章节数下限，写入 spec.gate.minSections")
 
     read_p = sub.add_parser("read", help="读取规格")
     read_p.add_argument("--project", required=True)
@@ -139,8 +206,18 @@ def main(argv: list[str] | None = None) -> int:
         draft = build_draft(args.title, args.audience, args.length, args.tone)
         if args.genre:
             draft["genre"] = args.genre
+        sections = parse_sections(args.sections, None)
+        if sections:
+            draft["sections"] = sections
+        if isinstance(args.min_sections, int) and args.min_sections >= 0:
+            draft["gate"]["minSections"] = args.min_sections
         write_json(target, draft)
-        emit({"ok": True, "path": str(target), "spec": draft, "next": "补全 sections 后调 word_spec freeze"})
+        next_step = (
+            "补全 sections 后调 word_spec freeze"
+            if not sections
+            else f"章节已登记 {len(sections)} 节；确认读者/字数后调 word_spec freeze"
+        )
+        emit({"ok": True, "path": str(target), "spec": draft, "next": next_step})
         return 0
 
     if args.action == "read":

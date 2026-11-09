@@ -172,6 +172,9 @@ const SCRIPTS = [
 	'wm_checks.py',
 	'draft_model.py',
 	'omml.py',
+	'fonts.py',
+	'wm_styles.py',
+	'citations.py',
 ];
 const pyDir = join(PKG_DIR, 'skills', 'word-master', 'scripts');
 
@@ -183,6 +186,44 @@ for (const asset of ['index.html', 'style.css', 'app.js', 'catalogs.json']) {
 	} catch {
 		check('FAIL', `审阅界面 ${asset}`, '缺失');
 	}
+}
+
+// 页预览是审阅界面的关键能力：DOM 锚点、接口调用、样式三者缺一不可。
+// 少了任何一处，界面会静默退化成"只有文字没有排版"，而这种退化很难被察觉。
+try {
+	const [html, js, css] = await Promise.all([
+		readFile(join(pyDir, 'review_ui', 'index.html'), 'utf8'),
+		readFile(join(pyDir, 'review_ui', 'app.js'), 'utf8'),
+		readFile(join(pyDir, 'review_ui', 'style.css'), 'utf8'),
+	]);
+	const anchors = ['page-strip', 'page-counter', 'page-viewer', 'page-image', 'btn-refresh-pages'];
+	const missingAnchors = anchors.filter((id) => !html.includes(`id="${id}"`));
+	check(
+		missingAnchors.length === 0 ? 'PASS' : 'FAIL',
+		'页预览 DOM 锚点',
+		missingAnchors.length === 0 ? `${anchors.length} 个齐全` : `缺 ${missingAnchors.join(', ')}`,
+	);
+	const jsBits = [
+		['/api/pages', '拉渲染页清单'],
+		['/api/page-map', '段落→页码映射'],
+		['renderPageStrip', '缩略条渲染'],
+		['highlightPageForSelection', '选中联动'],
+	];
+	const missingJs = jsBits.filter(([needle]) => !js.includes(needle)).map(([, label]) => label);
+	check(
+		missingJs.length === 0 ? 'PASS' : 'FAIL',
+		'页预览前端逻辑',
+		missingJs.length === 0 ? `${jsBits.length} 项齐全` : `缺 ${missingJs.join(', ')}`,
+	);
+	const cssBits = ['.page-thumb', '.page-strip', '#page-viewer'];
+	const missingCss = cssBits.filter((needle) => !css.includes(needle));
+	check(
+		missingCss.length === 0 ? 'PASS' : 'FAIL',
+		'页预览样式',
+		missingCss.length === 0 ? `${cssBits.length} 组齐全` : `缺 ${missingCss.join(', ')}`,
+	);
+} catch (error) {
+	check('WARN', '页预览完整性', String(error?.message ?? error).slice(0, 120));
 }
 
 // catalogs 结构：verdicts / global_intents 都得是非空数组且 id 唯一
@@ -292,6 +333,163 @@ if (python !== undefined) {
 	} catch (error) {
 		check('WARN', '默认偏好两侧一致', String(error?.message ?? error).slice(0, 160));
 	}
+
+	// 偏好能力表必须与实际检查项一致。
+	// 这张表决定了注入给模型的是"硬约束"还是"写作要求"，写错了会让用户以为
+	// 某个设置已被强制执行（而它其实只是建议）。这里核对两件事：
+	//   1) 表里登记的每个叶子键都能在偏好默认值里找到；
+	//   2) enforced 里登记的检查项，Python 侧确实有对应实现。
+	try {
+		const capProbe = [
+			'import json,sys',
+			'sys.path.insert(0, sys.argv[1])',
+			'from wm_common import DEFAULT_PREFERENCES',
+			'top = sorted(DEFAULT_PREFERENCES.keys())',
+			'print(json.dumps(top, ensure_ascii=True))',
+		].join('\n');
+		const { stdout } = await run(python, ['-c', capProbe, pyDir], {
+			timeout: 30000,
+			env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+		});
+		const topKeys = JSON.parse(stdout.trim());
+		const capability = mod.PREFERENCE_CAPABILITY;
+		check(
+			capability !== undefined && Array.isArray(capability.enforced) && Array.isArray(capability.advisory)
+				? 'PASS'
+				: 'FAIL',
+			'偏好能力表存在',
+			capability === undefined ? '未导出 PREFERENCE_CAPABILITY' : `${capability.enforced.length} 项强制 / ${capability.advisory.length} 项建议`,
+		);
+
+		// 每个登记项的顶层键必须在默认偏好里
+		const invalid = [];
+		for (const entry of [...(capability?.enforced ?? []), ...(capability?.advisory ?? [])]) {
+			const root = String(entry).split('.')[0];
+			if (!topKeys.includes(root)) invalid.push(entry);
+		}
+		check(
+			invalid.length === 0 ? 'PASS' : 'FAIL',
+			'偏好能力表键名有效',
+			invalid.length === 0 ? `对照 ${topKeys.length} 个顶层键` : `未知键：${invalid.join(', ')}`,
+		);
+
+		// 每个顶层偏好键都必须出现在能力表里（漏登记 = 用户不知道它生不生效）
+		const covered = new Set(
+			[...(capability?.enforced ?? []), ...(capability?.advisory ?? [])].map((e) => String(e).split('.')[0]),
+		);
+		const uncovered = topKeys.filter((k) => !covered.has(k));
+		check(
+			uncovered.length === 0 ? 'PASS' : 'FAIL',
+			'偏好能力表覆盖全部键',
+			uncovered.length === 0 ? '无遗漏' : `未登记：${uncovered.join(', ')}`,
+		);
+
+		// 样式层键（fonts / paragraphs / tables / textStyles / document）不在
+		// DEFAULT_PREFERENCES 里，必须由 STYLE_PREFERENCE_KEYS 单独登记，
+		// 否则"用户在改的这些键"完全没有出现在任何清单上。
+		const styleKeys = mod.STYLE_PREFERENCE_KEYS;
+		check(
+			Array.isArray(styleKeys) && styleKeys.length >= 5 ? 'PASS' : 'FAIL',
+			'样式层键已登记',
+			Array.isArray(styleKeys) ? styleKeys.join(', ') : '未导出 STYLE_PREFERENCE_KEYS',
+		);
+	} catch (error) {
+		check('WARN', '偏好能力表', String(error?.message ?? error).slice(0, 160));
+	}
+
+	// 新增的辅助模块必须能被 Python 导入（语法通过但 import 失败的情况真实存在）
+	for (const moduleName of ['fonts', 'wm_styles', 'citations']) {
+		const probe = ['import sys', 'sys.path.insert(0, sys.argv[1])', `import ${moduleName}`, 'print("ok")'].join('\n');
+		try {
+			const { stdout } = await run(python, ['-c', probe, pyDir], {
+				timeout: 30000,
+				env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+			});
+			check(stdout.trim() === 'ok' ? 'PASS' : 'FAIL', `模块可导入 ${moduleName}`, stdout.trim().slice(0, 80));
+		} catch (error) {
+			check('FAIL', `模块可导入 ${moduleName}`, String(error?.message ?? error).slice(0, 120));
+		}
+	}
+
+	// 样式系统必须覆盖四层，且默认值非空 —— 空默认等于"配了也没用"
+	try {
+		const styleProbe = [
+			'import json,sys',
+			'sys.path.insert(0, sys.argv[1])',
+			'from wm_styles import resolve_styles, DEFAULT_PARAGRAPHS, DEFAULT_FONTS, DEFAULT_TABLES, DEFAULT_TEXT_STYLES, DEFAULT_DOCUMENT',
+			'resolved = resolve_styles({}, {})',
+			'print(json.dumps({',
+			'  "fonts": len(DEFAULT_FONTS),',
+			'  "paragraphs": len(DEFAULT_PARAGRAPHS),',
+			'  "tables": len(DEFAULT_TABLES),',
+			'  "textStyles": len(DEFAULT_TEXT_STYLES),',
+			'  "document": len(DEFAULT_DOCUMENT),',
+			'  "resolvedBase": resolved["baseSizePt"],',
+			'}, ensure_ascii=True))',
+		].join('\n');
+		const { stdout } = await run(python, ['-c', styleProbe, pyDir], {
+			timeout: 30000,
+			env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+		});
+		const counts = JSON.parse(stdout.trim());
+		const enough =
+			counts.fonts >= 5 && counts.paragraphs >= 8 && counts.tables >= 5 && counts.textStyles >= 5 && counts.document >= 5;
+		check(
+			enough ? 'PASS' : 'FAIL',
+			'样式系统四层完整',
+			`字体 ${counts.fonts} / 段落 ${counts.paragraphs} / 表格 ${counts.tables} / 文字样式 ${counts.textStyles} / 文档 ${counts.document}`,
+		);
+		check(
+			typeof counts.resolvedBase === 'number' && counts.resolvedBase > 0 ? 'PASS' : 'FAIL',
+			'样式默认字号可用',
+			String(counts.resolvedBase),
+		);
+	} catch (error) {
+		check('WARN', '样式系统四层完整', String(error?.message ?? error).slice(0, 160));
+	}
+
+	// 字体别名表必须能认出中英文对应关系（否则"检查宋体装没装"永远查不到）
+	try {
+		const fontProbe = [
+			'import json,sys',
+			'sys.path.insert(0, sys.argv[1])',
+			'from fonts import candidates_for, license_of',
+			'print(json.dumps({',
+			'  "songti": candidates_for("宋体"),',
+			'  "times": candidates_for("Times New Roman"),',
+			'  "songLicense": license_of("宋体"),',
+			'  "sourceHanLicense": license_of("思源宋体"),',
+			'}, ensure_ascii=True))',
+		].join('\n');
+		const { stdout } = await run(python, ['-c', fontProbe, pyDir], {
+			timeout: 30000,
+			env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+		});
+		const info = JSON.parse(stdout.trim());
+		check(
+			Array.isArray(info.songti) && info.songti.includes('SimSun') ? 'PASS' : 'FAIL',
+			'字体别名 宋体→SimSun',
+			JSON.stringify(info.songti).slice(0, 80),
+		);
+		check(
+			Array.isArray(info.times) && info.times.includes('Times New Roman') ? 'PASS' : 'FAIL',
+			'字体别名 西文可用',
+			JSON.stringify(info.times).slice(0, 60),
+		);
+		// 授权分类不能把"宋体"误判成 OFL（"思源宋体"包含"宋体"是经典陷阱）
+		check(
+			!String(info.songLicense).includes('OFL') ? 'PASS' : 'FAIL',
+			'字体授权分类不串味',
+			`宋体→${String(info.songLicense).slice(0, 30)}`,
+		);
+		check(
+			String(info.sourceHanLicense).includes('OFL') ? 'PASS' : 'FAIL',
+			'字体授权分类 思源→OFL',
+			String(info.sourceHanLicense).slice(0, 30),
+		);
+	} catch (error) {
+		check('WARN', '字体别名表', String(error?.message ?? error).slice(0, 160));
+	}
 }
 
 // ── 5. 发布卫生 ────────────────────────────────────────────────────────────
@@ -301,6 +499,37 @@ check(allFiles.length > 0 ? 'PASS' : 'FAIL', '文件清单', `${allFiles.length}
 
 const junk = allFiles.filter((f) => /(__pycache__|\.pyc$|\.tmp$|\.log$|node_modules)/.test(f));
 check(junk.length === 0 ? 'PASS' : 'FAIL', '无垃圾文件', junk.length === 0 ? '干净' : junk.join(', '));
+
+// 版本号三方一致：package.json / git tag / 发布产物。
+// 踩过：v0.3.0 的 tag 指向的提交里 package.json 还是 0.2.0，而 npm 上已经是
+// 0.3.0 —— 从 GitHub 装会拿到与 npm 不同的代码。这里至少守住"tag 与
+// package.json 一致"这一条（有 git 环境时检查，无 git 时跳过）。
+try {
+	const pkgJson = JSON.parse(await readFile(join(PKG_DIR, 'package.json'), 'utf8'));
+	check(
+		typeof pkgJson.version === 'string' && /^\d+\.\d+\.\d+/.test(pkgJson.version) ? 'PASS' : 'FAIL',
+		'版本号格式',
+		String(pkgJson.version),
+	);
+	try {
+		const { stdout: tags } = await run('git', ['tag', '--points-at', 'HEAD'], { cwd: PKG_DIR, timeout: 15000 });
+		const pointing = tags.split(/\r?\n/).map((s) => s.trim()).filter((s) => s !== '');
+		if (pointing.length === 0) {
+			check('WARN', 'HEAD 版本标签', '当前提交没有 tag（发版前请补）');
+		} else {
+			const mismatched = pointing.filter((tag) => tag.replace(/^v/, '') !== pkgJson.version);
+			check(
+				mismatched.length === 0 ? 'PASS' : 'FAIL',
+				'HEAD 版本标签',
+				mismatched.length === 0 ? `${pointing.join(', ')} = ${pkgJson.version}` : `tag ${mismatched.join(', ')} ≠ package.json ${pkgJson.version}`,
+			);
+		}
+	} catch {
+		check('WARN', 'HEAD 版本标签', '无 git 环境，跳过');
+	}
+} catch (error) {
+	check('FAIL', '版本号格式', String(error?.message ?? error).slice(0, 120));
+}
 
 const TEXT_EXT = /\.(js|mjs|json|yml|yaml|md|py|txt)$/;
 const textFiles = allFiles.filter((f) => TEXT_EXT.test(f));

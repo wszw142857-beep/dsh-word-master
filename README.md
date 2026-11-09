@@ -41,6 +41,10 @@
 | 一次吐完整篇，前后风格漂移 | 逐节写，返工只影响一节 |
 | 用户丢来一份 PDF 就没法接 | `word_convert` 直接读 PDF/Word/Excel/PPT/网页 |
 | 套了单位模板却没用上 | `word_template` 提取版式，且 freeze 不覆盖它 |
+| 指定了字体，渲染出来却是宋体 | `word_font` 查本机装没装，缺了给获取方案 |
+| 想改版式只能改脚本 | `word_style` 五层可配：字体/段落/表格/文字样式/文档 |
+| 不知道文档里有什么问题被跳过 | 偏好能力表区分"质检门会查"与"只是写作要求" |
+| 交付文档没有页码、目录、图表编号 | 构建时自动生成目录域、页码、题注 |
 
 ## 安装
 
@@ -163,18 +167,42 @@ dsh plugin --profile desktop add D:/dsh/plugins/dsh-word-master
 |---|---|
 | `word_project` | 项目生命周期：init / import-sources / validate / info |
 | `word_convert` | PDF / Word / Excel / PPT / 网页 → Markdown |
-| `word_env` | 环境体检 |
+| `word_env` | 环境体检（含样式声明的字体） |
 | `word_pref` | 读写偏好；生成可写入记忆空间的文本 |
+| `word_style` | 字体 / 段落格式 / 表格样式 / 文字样式组 / 文档设置 |
+| `word_font` | 字体枚举、检查、获取方案、安装（免管理员） |
 | `word_template` | 从现成 docx 提取版式并套用 |
-| `word_spec` | init / read / freeze 规格 |
+| `word_spec` | init（可登记 sections）/ read / freeze 规格 |
 | `word_build` | Markdown → DOCX |
 | `word_gate` | 质检门（退出码 0/2/3/4） |
-| `word_review` | HTML 审阅界面（起/停/查/读决定） |
+| `word_review` | HTML 审阅界面（起/停/查/读决定，带排版预览） |
 | `word_render` | DOCX → PDF → 逐页 PNG |
 | `word_visual` | 从 PDF 量排版判据 |
 | `word_export` | 定稿导出（可带 PDF） |
 | `word_read` | 读现有 DOCX 结构，改稿前用 |
 | `word_pref_section` | 查看当前生效的偏好原文 |
+
+## 样式与字体
+
+版式不是写死的。五层都可配，改偏好即生效：
+
+```jsonc
+// word_style { action: "set", patch: {...} }
+{
+  "fonts": { "heading": { "eastAsia": "黑体", "latin": "Arial" } },
+  "paragraphs": { "body": { "lineSpacing": 20, "lineSpacingRule": "exactly" } },
+  "tables": { "style": "threeLine", "headerFill": "DDEBF7" },
+  "textStyles": { "inlineCode": { "fill": "F2F2F2" } },
+  "document": { "pageNumberFormat": "第 {page} 页", "tocEnabled": true }
+}
+```
+
+`word_style action=schema` 列出全部可配项与内置默认。
+
+**字体缺失**是最常见的"设置没生效"真因：Word 只引用字体名，缺了渲染器静默回退。
+`word_font action=plan` 识别缺什么并给出获取途径 —— 思源/Noto 是 SIL OFL 可自由
+下载，方正/汉仪等商业字体只给提示不代取（授权风险不该由脚本替你承担）。装字体走
+用户目录 + `HKCU` 注册表，不需要管理员权限。
 
 ### `word_project validate`：随时知道做到哪一步
 
@@ -229,8 +257,10 @@ word_pref { action: "set", patch: { formatting: { bodySizePt: 10.5 } } }
 node verify.mjs
 ```
 
-50 项检查，覆盖：插件契约、工具 schema、skill 载荷与占位符展开、Python 语法与依赖、
-脚本 CLI 可用性、**JS 与 Python 两侧默认偏好一致性**、发布卫生（无本机路径/凭据/垃圾）。
+86 项检查，覆盖：插件契约、工具 schema、skill 载荷与占位符展开、Python 语法与依赖、
+脚本 CLI 可用性、**JS 与 Python 两侧默认偏好一致性**、**偏好能力表覆盖率**、
+**样式系统五层完整性**、**字体别名与授权分类**、**审阅界面页预览完整性**、
+发布卫生（无本机路径/凭据/垃圾）。
 
 ## 结构
 
@@ -275,6 +305,53 @@ dsh-word-master/
 
 7. **中文字体要设 `w:eastAsia`**。只设 `font.name` 写的是 `w:rFonts/@ascii`，
    Word 会用主题字体回退，看起来"设置没生效"。
+
+8. **`Title` 样式还带一条主题蓝下边框**。改字体颜色只改了字，`w:pBdr/w:bottom`
+   还在——渲染出来标题下面永远横着一条蓝线。必须显式移除 `w:pBdr`。
+
+9. **docx 的标题层级是平移过的**。构建时 `#`→Title(0)、`##`→Heading 1，而质检
+   按 Markdown 的 1/2/3 级切节。读 docx 做检查时必须**反平移回来**（Title→1、
+   Heading N→N+1），否则同一篇稿子"写作途中 PASS、构建后 WARN"——h3 在 docx 里
+   会变成一整节。
+
+10. **遍历 docx 要按 body 顺序**。先收段落、再追加表格的做法会让表格全部跑到
+    文档末尾，审阅界面按行号定位质检发现时就指错位置。必须用
+    `document.element.body.iterchildren()` 顺序遍历。
+
+11. **有序列表编号跨组连续**。`List Number` 样式共享一个 `w:numId`，第一节
+    1、2，第二节接着 3、4。让每组重启需要建独立的 `w:num` + `w:startOverride`，
+    几十行底层 XML 还容易和模板冲突。改成**字面量序号 + 悬挂缩进**更稳，
+    往返转换也能原样读回。
+
+12. **行内公式必须最先切**。若放在粗体/斜体之后处理，`$E=mc^2$` 的 `$E` 会被
+    当成普通文本、`$` 落单，渲染出来是 "=mc^2$"。正确顺序是
+    公式 → 脚注 → 行内代码 → 粗体 → 斜体。
+
+13. **脚注不是"上标数字"**。只写上标文字在 Word 里是普通字符：点不开、删不掉、
+    不会重排编号。必须写 `w:footnoteReference` 并把正文放进 `footnotes.xml`，
+    连同 content-type 与关系一起注册。
+
+14. **LibreOffice 不求值 TOC 域**。只放 `TOC \o` 域，转 PDF 后目录是空的——
+    渲染预览里看起来像 bug，也骗过了视觉闸门。必须**预填静态条目**，Word 打开
+    时 F9 会替换成真实页码。
+
+15. **环境变量名不能当 Python 变量用**。`word_env` 曾经永远报"python-docx 缺失"：
+    探针脚本把 `__import_json__` 当**变量名**引用，而它只存在于环境变量里，
+    每次抛 `NameError`，异常被吞掉后所有依赖都被判为缺失。现在统一
+    `os.environ.get("WM_DEP_NAMES")`。
+
+16. **`w:jc=center` 不代表看着居中**。目录标题设了居中仍偏右，是因为前一段
+    （文档主标题）的缩进让它视觉基线错位。段落级的 `w:ind` 要一起清。
+
+17. **偏好里有大量"装饰品"**。11 个顶层偏好键只有 4 个真正被读；`citation`、
+    `resultsChapter`、`terminology` 全代码库只出现在定义处。声明了却不执行比
+    不声明更糟——用户以为门禁在管。现在有 `PREFERENCE_CAPABILITY` 表显式区分
+    「质检门会查」与「只是写作要求」，且 `verify.mjs` 会检查覆盖率。
+
+18. **`spec.sections` 曾经没有写入通道**。`check_sections_present` 会按它查缺章节
+    （宣传的 P0 之一），但 `spec.py init` 没有 `--sections` 参数，只能手改 JSON——
+    于是这项 P0 在正常流程里永远触发不了。现在 `word_spec` 的 `sections` 参数
+    一键登记。
 
 ## License
 

@@ -10,7 +10,7 @@
 | 学到的机制 | PPT Master 中的形态 | 本项目中的落地 |
 |---|---|---|
 | **agent preset 隔离** | `@deepseek-ai/dsh-agent-preset` 声明行 + `cordis.patch.yml` | 同构：`preset-word-master` |
-| **工具集分层** | 32 个 `ppt_*` 工具，一个脚本一个工具 | 13 个 `word_*` 工具 |
+| **工具集分层** | 32 个 `ppt_*` 工具，一个脚本一个工具 | 16 个 `word_*` 工具 |
 | **`extra_args` 逃生口** | 未建模旗标原样透传 | 每个脚本类工具都支持 |
 | **每工具带 `cwd`** | 不假设进程工作目录 | 同构 |
 | **skill provider + `${SKILL_DIR}` 展开** | 在 `get()` 阶段替换为真实绝对路径 | 同构，零依赖实现 |
@@ -24,7 +24,7 @@
 | **面板布局与配色** | `svg_editor` 深色三栏（200 / flex / 280）、`#1a1a2e` 系 | 同构 |
 | **素材转换分层** | `source_to_md/` 每格式一个转换器 | `convert.py` 五格式 |
 | **模板系统** | brands / layouts / decks 三类 + 索引 | 简化为**样式集合**（见下） |
-| **自检脚本** | `verify.mjs` 复刻 `installBundle` 硬校验 | 同构，67 项 |
+| **自检脚本** | `verify.mjs` 复刻 `installBundle` 硬校验 | 同构，86 项 |
 
 ## 有意做出的差异
 

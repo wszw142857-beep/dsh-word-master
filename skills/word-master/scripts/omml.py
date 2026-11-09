@@ -123,6 +123,10 @@ def _nary(char: str, lower: str, upper: str, body: str) -> str:
     if upper == "":
         props += '<m:supHide m:val="1"/>'
     props += "</m:naryPr>"
+    # 被积式开头的空白要剥掉：`\int_0^1 x^2 dx` 解析出的 body 以空格起头，
+    # 生成 `<m:t> </m:t>` 后 LibreOffice 会把它渲染成一个方框（缺口字），
+    # 看起来像公式损坏。空白在这里没有语义，直接去掉最安全。
+    body = body.lstrip()
     return f"<m:nary>{props}<m:sub>{lower}</m:sub><m:sup>{upper}</m:sup><m:e>{body}</m:e></m:nary>"
 
 

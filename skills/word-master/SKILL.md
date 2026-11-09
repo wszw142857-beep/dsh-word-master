@@ -69,8 +69,10 @@ metadata:
 ```
 ⓪ word_project    建项目 + 收素材               —（新项目或素材陆续进来时）
 ⓪b word_convert    素材转 Markdown            —（用户给的不是 md 时）
-① word_env        体检                    🚧 解释器与依赖就绪
+① word_env        体检                    🚧 解释器与依赖就绪 + 字体齐备
 ② word_pref       偏好核对                 🚧 用户新要求已落盘
+   word_style     版式（字体/段落/表格/样式组）  —（需要非默认版式时）
+   word_font      字体检查与补齐              —（word_env 报缺字体时）
    word_template  套模板（可选）             —（用户有规范文档时）
 ③ word_spec       规格冻结        ⛔ BLOCKING  等用户确认章节结构
 ④ 写 draft.md     逐节写正文                 —（遵守已注入的偏好）
@@ -80,6 +82,18 @@ metadata:
 ⑧ word_render     渲染闸门 + 视觉判据         —（必须逐页看图）
 ⑨ word_export     导出定稿                   —
 ```
+
+### ③ 规格冻结时务必登记章节
+
+`word_spec action=init` 的 `sections` 是**质检门查缺章节的依据**：
+
+```
+word_spec { action: "init", project: "...", title: "标题",
+            sections: ["引言", "材料与方法", "结果与分析", "结论"] }
+```
+
+不传 `sections` 就等于放弃「缺章节」这项 P0 —— 那一项检查在冻结后完全失效。
+章节名要与正文里的 `## 标题` 一致（比对时忽略空白差异）。
 
 ### ⓪ 建项目与收素材（`word_project`）
 
@@ -177,12 +191,18 @@ P1：节首句不合句式、方法章出现具体数值。
 
 ### ⑦ 审阅界面（⛔ 硬停）
 
-`word_review action=open` 起本地页面并**把 URL 给用户**。用户在页面上：
+`word_review action=open` 起本地页面并**把 URL 给用户**。左栏 = 段落目录 + 排版
+预览，中间 = 正文，右栏 = 标注。用户在页面上：
 
 - 直接改字（写回 `draft.md`）
 - 段落右上角 💬 提意见（写进 `review-notes.json`）
 - 底部写整篇级意见
 - 点"应用修复"接受质检门的自动修复建议
+- **先跑过 `word_render` 后，左栏会出现逐页缩略图** —— 点开能放大看真实排版，
+  选中的段落会高亮它所在的页
+
+排版预览值得强调：字体回退、表格错位、标题孤行这些问题只有看图才发现，纯文本
+界面永远看不出来。如果用户还没渲染过，提示他先 `word_render`。
 
 **交接判据**：等用户说"好了/继续"，或 `word_review action=notes` 能看到意见之后，
 先 `action=stop` 关掉服务器，再读 `review-notes.json` 与 `draft.md` 按意见改。
@@ -217,13 +237,15 @@ LibreOffice 缺失时 `word_render` 会跳过并说明 —— 此时只能说"�
 |---|---|
 | `word_project` | 建项目、收素材、查进度与漏步（**跨会话先跑 validate**） |
 | `word_convert` | 素材不是 Markdown 时（PDF/Word/Excel/PPT/网页） |
-| `word_env` | 开工第一步 |
-| `word_pref` | 读/写偏好；用户提新要求时 |
+| `word_env` | 开工第一步；顺带查样式里声明的字体装没装 |
+| `word_pref` | 读/写写作偏好；用户提新要求时 |
+| `word_style` | 字体/段落格式/表格样式/文字样式组的读写（**改版式走这个**） |
+| `word_font` | 字体资产：list 列本机、check 查装没装、plan 给获取方案、install 装文件 |
 | `word_template` | 套现成 .docx 的版式（inspect/save/list/apply） |
-| `word_spec` | init 建草稿、freeze 冻结、read 复查 |
+| `word_spec` | init 建草稿（**务必用 sections 登记章节**）、freeze 冻结、read 复查 |
 | `word_build` | 从 draft.md 构建 docx |
 | `word_gate` | 每次构建后必跑，P0 阻断交付 |
-| `word_review` | 起/停/查审阅界面，读意见 |
+| `word_review` | 起/停/查审阅界面（带排版预览），读意见 |
 | `word_render` | 交付前必跑，出 PDF 与逐页 PNG |
 | `word_visual` | 渲染后量排版（行距/越界/重叠/孤行） |
 | `word_export` | 过闸后导出定稿（可带 PDF） |
@@ -231,6 +253,56 @@ LibreOffice 缺失时 `word_render` 会跳过并说明 —— 此时只能说"�
 | `word_pref_section` | 核对当前生效的偏好原文 |
 
 所有脚本类工具都支持 `extra_args` 透传未建模旗标，以及 `cwd` 指定工作目录。
+
+## 样式与字体（`word_style` / `word_font`）
+
+版式不是写死在脚本里的。**字体、段落格式、表格、文字样式组、文档设置**五层都可配：
+
+```jsonc
+// word_style { action: "set", patch: {...} }
+{
+  "fonts": {
+    "body":    { "eastAsia": "宋体", "latin": "Times New Roman" },
+    "heading": { "eastAsia": "黑体", "latin": "Arial" },
+    "code":    { "latin": "Consolas" }
+  },
+  "paragraphs": {
+    "body":     { "lineSpacing": 20, "lineSpacingRule": "exactly", "firstLineIndentChars": 2 },
+    "heading1": { "sizeDelta": 4, "bold": true, "spaceBeforePt": 12 }
+  },
+  "tables": { "style": "threeLine", "headerFill": "DDEBF7", "numericAlign": "right" },
+  "textStyles": { "inlineCode": { "fill": "F2F2F2" } },
+  "document": { "pageNumberFormat": "第 {page} 页", "tocEnabled": true }
+}
+```
+
+- 角色：`body` / `heading` / `title` / `caption` / `code` / `tableHeader` / `tableBody` / `footer`
+- 段落角色：`body` / `title` / `heading1..3` / `list` / `quote` / `caption` / `math` / `tableCell` / `footer`
+- `sizeDelta` 相对正文字号，**整体放大一号只需改基准字号**
+- 行距规则：`multiple` / `exactly` / `atLeast` / `single`
+- 表格样式：`threeLine`（学术三线表）/ `grid`（全框线）/ `plain`（无线）
+- 用 `word_style action=schema` 看全部可配项与内置默认
+
+### 字体缺失怎么办
+
+Word 只**引用**字体名，字形在打开它的机器上。缺字体时渲染器静默回退，表现就是
+"设置没生效"。所以：
+
+```
+word_font action=check names=["思源宋体","方正小标宋"]
+word_font action=plan  names=["思源宋体"]      # 给获取方案 + 授权提示
+word_font action=install source="D:/fonts/SourceHanSerifSC-Regular.otf"
+```
+
+`plan` **不联网**，它识别缺什么并给出可执行途径：
+
+| 分类 | 处置 |
+|---|---|
+| `systemBundled`（宋体/黑体/仿宋/楷体） | 通常本机未装 Office；或换成已装的替代族 |
+| `freeDownload`（思源/Noto，SIL OFL） | 可从官方项目下载后 `install` |
+| `commercial`（方正/汉仪等） | **不能代取**，需用户提供或购买授权 |
+
+装字体走用户目录（`%LOCALAPPDATA%\Microsoft\Windows\Fonts` + `HKCU`），**免管理员**。
 
 ## 项目目录约定
 

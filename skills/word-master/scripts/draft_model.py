@@ -168,52 +168,90 @@ def blocks_from_markdown(path: str | Path) -> list[dict]:
     return blocks
 
 
+def docx_heading_level(style_name: str) -> int | None:
+    """把 Word 的样式名换算成**与 Markdown 同构**的标题级别。
+
+    为什么必须换算
+    --------------
+    `build_docx.py` 写出的层级是刻意平移过的：`#` → Title(0)、`##` → Heading 1 …
+    这样 Word 的导航窗格与目录域才正常。若这里直接拿 Heading 的序号当级别，
+    同一份稿子在 `draft.md` 上量出 `[1,2,3]`、在 `output.docx` 上量出 `[0,1,2]`，
+    于是 `sections_of()` 按 1/2 级切节时，两边切出来的"节"完全不同 —— 直接后果
+    是同一篇稿子"写作途中 PASS、构建后 WARN"（h3 在 docx 里变成了一节）。
+
+    所以这里反平移回来：Title → 1，Heading N → N+1。判据语义在两侧必须一致，
+    否则质检门的结论没有意义。
+    """
+    name = (style_name or "").strip()
+    if name.lower() in ("title", "标题"):
+        return 1
+    match = re.match(r"^(?:Heading|标题)\s*(\d+)$", name, re.IGNORECASE)
+    if match:
+        return int(match.group(1)) + 1
+    return None
+
+
+def _table_block(table, line: int) -> dict | None:
+    """把一张表压成一个块（单元格文本按行列顺序拼接）。"""
+    cells: list[str] = []
+    for row in table.rows:
+        for cell in row.cells:
+            value = cell.text.strip()
+            if value != "":
+                cells.append(value)
+    if not cells:
+        return None
+    return {
+        "kind": "table",
+        "level": None,
+        "text": " | ".join(cells),
+        "raw": "",
+        "line": line,
+    }
+
+
 def blocks_from_docx(path: str | Path) -> list[dict]:
-    """解析 docx 成块序列（供最终质检用）。"""
+    """解析 docx 成块序列（供最终质检用）。
+
+    必须**按正文出现顺序**遍历段落与表格
+    ------------------------------------
+    早期版本先收集全部段落、再把全部表格追加到末尾，于是两张分别位于第二节
+    前后的表，在块序列里都排到最后。审阅界面按 `line` 定位质检发现时会指错
+    位置，`sections_of()` 也会把表塞进错误的章节（方法章的表格数字会被当成
+    结果章的内容）。所以这里用底层的 `document.element.body` 顺序遍历。
+    """
     from docx import Document
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
 
     document = Document(str(path))
     blocks: list[dict] = []
-    for index, paragraph in enumerate(document.paragraphs):
-        text = paragraph.text.strip()
-        if text == "":
-            continue
-        style = (paragraph.style.name or "").strip()
-        match = re.match(r"^(?:Heading|标题)\s*(\d+)$", style, re.IGNORECASE)
-        level = None
-        kind = "paragraph"
-        if match:
-            level = int(match.group(1))
-            kind = "heading"
-        elif style.lower() in ("title", "标题"):
-            level = 0
-            kind = "heading"
-        blocks.append(
-            {
-                "kind": kind,
-                "level": level,
-                "text": text,
-                "raw": text,
-                "line": index + 1,
-            }
-        )
-    for table in document.tables:
-        cells = []
-        for row in table.rows:
-            for cell in row.cells:
-                value = cell.text.strip()
-                if value != "":
-                    cells.append(value)
-        if cells:
+    position = 0
+
+    for child in document.element.body.iterchildren():
+        tag = child.tag.split("}")[-1]
+        if tag == "p":
+            position += 1
+            paragraph = Paragraph(child, document)
+            text = paragraph.text.strip()
+            if text == "":
+                continue
+            level = docx_heading_level(paragraph.style.name if paragraph.style is not None else "")
             blocks.append(
                 {
-                    "kind": "table",
-                    "level": None,
-                    "text": " | ".join(cells),
-                    "raw": "",
-                    "line": blocks[-1]["line"] + 1 if blocks else 1,
+                    "kind": "heading" if level is not None else "paragraph",
+                    "level": level,
+                    "text": text,
+                    "raw": text,
+                    "line": position,
                 }
             )
+        elif tag == "tbl":
+            position += 1
+            block = _table_block(Table(child, document), position)
+            if block is not None:
+                blocks.append(block)
+
     return blocks
 
 
