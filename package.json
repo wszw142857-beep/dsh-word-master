@@ -1,6 +1,6 @@
 {
   "name": "dsh-word-master",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Word Master for DeepSeek Harness — agent preset 形式提供全套 word_* 工具（偏好记忆→样式系统→规格冻结→正文生成→质检门→排版渲染→导出 DOCX/PDF），只在选中该预设的会话里生效，不占用其他会话的上下文。",
   "keywords": [
     "dsh",
