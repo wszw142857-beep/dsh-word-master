@@ -23,6 +23,11 @@ LIST_ORDERED = re.compile(r"^\s*(\d+)[.)]\s+(.*)$")
 TABLE_ROW = re.compile(r"^\s*\|(.+)\|\s*$")
 TABLE_DIVIDER = re.compile(r"^\s*\|?[\s:|-]+\|?\s*$")
 
+# 段落级样式指令：`<!-- style: {...} -->`。
+# 它不影响正文内容，解析块序列时**必须跳过** —— 否则它会变成一个"段落"出现
+# 在审阅界面里，而且后续所有行号的语义都会和构建侧错开一位。
+STYLE_DIRECTIVE = re.compile(r"^\s*<!--\s*style:\s*(\{.*?\})\s*-->\s*$")
+
 
 def _clean_inline(text: str) -> str:
     """去掉行内标记，供检查使用（判据针对"读者看到的字"）。"""
@@ -40,6 +45,7 @@ def blocks_from_markdown(path: str | Path) -> list[dict]:
 
     blocks: list[dict] = []
     i = 0
+    pending_override: dict | None = None
     while i < len(lines):
         line = lines[i]
         stripped = line.strip()
@@ -49,11 +55,32 @@ def blocks_from_markdown(path: str | Path) -> list[dict]:
             i += 1
             continue
 
+        # 段落级样式指令：不产块，只记下给下一个块
+        style_match = STYLE_DIRECTIVE.match(stripped)
+        if style_match is not None:
+            import json as _json
+            try:
+                parsed = _json.loads(style_match.group(1))
+                if isinstance(parsed, dict):
+                    pending_override = parsed
+            except Exception:  # noqa: BLE001 - 坏指令按不存在处理
+                pass
+            i += 1
+            continue
+
+        def _append(block: dict) -> None:
+            """附上待应用的样式覆盖后入列。"""
+            nonlocal pending_override
+            if pending_override is not None:
+                block["styleOverride"] = pending_override
+                pending_override = None
+            blocks.append(block)
+
         # 标题
         if stripped.startswith("#"):
             match = re.match(r"^(#{1,6})\s+(.*)$", stripped)
             if match:
-                blocks.append(
+                _append(
                     {
                         "kind": "heading",
                         "level": len(match.group(1)),
@@ -80,7 +107,7 @@ def blocks_from_markdown(path: str | Path) -> list[dict]:
                 if match:
                     cells.extend(c.strip() for c in match.group(1).split("|"))
                 i += 1
-            blocks.append(
+            _append(
                 {
                     "kind": "table",
                     "level": None,
@@ -102,7 +129,7 @@ def blocks_from_markdown(path: str | Path) -> list[dict]:
                     i += 1
                 if i < len(lines):
                     i += 1
-            blocks.append(
+            _append(
                 {
                     "kind": "math",
                     "level": None,
@@ -115,7 +142,7 @@ def blocks_from_markdown(path: str | Path) -> list[dict]:
 
         unordered = LIST_UNORDERED.match(stripped)
         if unordered:
-            blocks.append(
+            _append(
                 {
                     "kind": "list",
                     "level": None,
@@ -129,7 +156,7 @@ def blocks_from_markdown(path: str | Path) -> list[dict]:
 
         ordered = LIST_ORDERED.match(stripped)
         if ordered:
-            blocks.append(
+            _append(
                 {
                     "kind": "list",
                     "level": None,
@@ -142,7 +169,7 @@ def blocks_from_markdown(path: str | Path) -> list[dict]:
             continue
 
         if stripped.startswith(">"):
-            blocks.append(
+            _append(
                 {
                     "kind": "quote",
                     "level": None,
@@ -154,7 +181,7 @@ def blocks_from_markdown(path: str | Path) -> list[dict]:
             i += 1
             continue
 
-        blocks.append(
+        _append(
             {
                 "kind": "paragraph",
                 "level": None,

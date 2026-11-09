@@ -39,13 +39,25 @@ import sys
 import threading
 import time
 import webbrowser
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from wm_common import force_utf8_stdio, load_preferences, read_json, write_json  # noqa: E402
+from wm_common import (  # noqa: E402
+    deep_merge,
+    force_utf8_stdio,
+    load_preferences,
+    preferences_path,
+    read_json,
+    write_json,
+)
 import wm_checks  # noqa: E402
 import draft_model  # noqa: E402
+
+# 段落级样式指令的识别规则与构建侧共用同一个定义 —— 两边各写一份必然会漂移，
+# 界面认得出、构建认不出，用户就会遇到"改了没生效"。
+from build_docx import STYLE_DIRECTIVE  # noqa: E402
 
 DEFAULT_PORT = 5070
 LOCK_NAME = ".review-lock.json"
@@ -84,10 +96,164 @@ def normalize_for_match(text: str) -> str:
     return re.sub(r"\s+", "", text)
 
 
-def load_catalogs() -> dict:
-    """读结构化选项清单（枚举完整清单，不经 AI 现场生成）。"""
+def paragraph_role_of(block: dict, is_doc_title: bool = False) -> str:
+    """把块映射到它使用的段落样式角色。
+
+    这个映射必须与 `build_docx.py` 渲染时的选择**完全一致**，否则界面显示的
+    "这一段会用某样式"就是假的。构建侧的规则是：
+    - **第一个** 1 级标题 → `title`（文档主标题，居中、字号更大）
+    - 其余 1/2/3 级标题 → `heading1/2/3`
+    - 列表项 → `list`，引用 → `quote`，表格 → `tableCell`，公式 → `math`
+    - 普通段落 → `body`
+
+    注意"第一个 1 级标题"这条：块序列里的 heading 没有"是不是文档主标题"的
+    信息，必须由调用方按出现顺序判定。早期只看 level，结果文档大标题被显示成
+    heading1（黑体 16pt），与实际渲染的 title（黑体 20pt、居中）差了一整档。
+    """
+    kind = block.get("kind")
+    if kind == "heading":
+        level = block.get("level") or 1
+        if level == 0 or (is_doc_title and level == 1):
+            return "title"
+        return f"heading{min(level, 3)}"
+    if kind == "list":
+        return "list"
+    if kind == "quote":
+        return "quote"
+    if kind == "table":
+        return "tableCell"
+    if kind == "math":
+        return "math"
+    return "body"
+
+
+def describe_role(styles: dict, role: str, override: dict | None = None) -> dict:
+    """把某个段落角色的最终样式压成一句可读描述 + 结构化字段。
+
+    界面要同时做两件事：给人看（"黑体 16pt / 1.5 倍行距 / 居中"），以及
+    选中后填充编辑控件（需要结构化的值）。所以两样都给。
+
+    `override` 是该段自己的段落级覆盖（来自 `<!-- style: ... -->`）。有覆盖时
+    描述里要能看出来 —— 否则用户改了某一段、界面仍显示角色默认值，会以为
+    没生效。
+    """
+    from wm_styles import role_font, role_size
+
+    section = dict(styles["paragraphs"].get(role) or styles["paragraphs"]["body"])
+    over = override if isinstance(override, dict) else {}
+    for key in ("alignment", "lineSpacing", "lineSpacingRule", "firstLineIndentChars",
+                "leftIndentPt", "rightIndentPt", "hangingIndentPt",
+                "spaceBeforePt", "spaceAfterPt", "bold", "keepWithNext", "pageBreakBefore"):
+        if key in over:
+            section[key] = over[key]
+
+    latin, east = role_font(styles, "heading" if role.startswith("heading") else
+                            ("title" if role == "title" else ("caption" if role == "caption" else
+                             ("code" if role == "code" else "body"))))
+    # 字号：override 的绝对值优先，其次 sizeDelta 偏移
+    if isinstance(over.get("fontSizePt"), (int, float)):
+        size = float(over["fontSizePt"])
+    elif isinstance(over.get("sizeDelta"), (int, float)):
+        size = max(styles["baseSizePt"] + float(over["sizeDelta"]), 5.0)
+    else:
+        size = role_size(styles, role)
+
+    rule = section.get("lineSpacingRule") or "multiple"
+    spacing = section.get("lineSpacing")
+    if rule == "single":
+        spacing_text = "单倍行距"
+    elif rule in ("exactly", "atLeast") and isinstance(spacing, (int, float)):
+        spacing_text = f"{'固定' if rule == 'exactly' else '最小'} {spacing} 磅"
+    elif isinstance(spacing, (int, float)):
+        spacing_text = f"{spacing} 倍行距"
+    else:
+        spacing_text = "—"
+
+    align_map = {"left": "左对齐", "center": "居中", "right": "右对齐", "justify": "两端对齐"}
+    indent = section.get("firstLineIndentChars")
+    bits = [f"{east} {size:g}pt"]
+    if east != latin:
+        bits.append(f"西文 {latin}")
+    bits.append(spacing_text)
+    bits.append(align_map.get(str(section.get("alignment") or "justify"), "两端对齐"))
+    if isinstance(indent, (int, float)) and indent:
+        bits.append(f"首行缩进 {indent:g} 字")
+    left_indent = section.get("leftIndentPt")
+    if isinstance(left_indent, (int, float)) and left_indent:
+        bits.append(f"左缩进 {left_indent:g}磅")
+    if section.get("bold") is True:
+        bits.append("加粗")
+    if section.get("pageBreakBefore") is True:
+        bits.append("段前分页")
+
+    return {
+        "summary": " · ".join(bits),
+        "font": {"eastAsia": east, "latin": latin},
+        "sizePt": size,
+        "lineSpacing": spacing,
+        "lineSpacingRule": rule,
+        "alignment": section.get("alignment") or "justify",
+        "firstLineIndentChars": indent,
+        "leftIndentPt": left_indent,
+        "rightIndentPt": section.get("rightIndentPt"),
+        "hangingIndentPt": section.get("hangingIndentPt"),
+        "spaceBeforePt": section.get("spaceBeforePt"),
+        "spaceAfterPt": section.get("spaceAfterPt"),
+        "bold": section.get("bold") is True,
+        "keepWithNext": section.get("keepWithNext") is True,
+        "pageBreakBefore": section.get("pageBreakBefore") is True,
+        "hasOverride": bool(over),
+    }
+
+
+def load_catalogs(profiles: list[str] | None = None) -> dict:
+    """读结构化选项清单，并按需合并学科 profile。
+
+    为什么把学科专属项挪进 profile
+    ------------------------------
+    早期把"移到方法章""补文献引用"这类**论文专用**操作直接放进主清单，于是
+    写公文、说明书、合同的用户也会看到这些按钮 —— 点了没意义，还让人以为
+    这个工具只服务学术写作。通用清单必须对任何文类都成立。
+
+    学科/文类专属的快捷项放在 `profiles` 里，默认不加载；用户或预设启用时
+    （`word_review` 传 profiles，或项目 spec 里写 `catalogsProfiles`）才追加。
+    """
     payload = read_json(UI_DIR / CATALOGS_NAME, default=None)
-    return payload if isinstance(payload, dict) else {}
+    if not isinstance(payload, dict):
+        return {}
+
+    catalog = {
+        "verdicts": list(payload.get("verdicts") or []),
+        "global_intents": list(payload.get("global_intents") or []),
+        "severities": list(payload.get("severities") or []),
+    }
+
+    wanted = [p for p in (profiles or []) if isinstance(p, str) and p.strip()]
+    available = payload.get("profiles") if isinstance(payload.get("profiles"), dict) else {}
+    applied: list[str] = []
+    for name in wanted:
+        profile = available.get(name)
+        if not isinstance(profile, dict):
+            continue
+        applied.append(name)
+        existing = {item.get("id") for item in catalog["verdicts"]}
+        for item in profile.get("verdicts") or []:
+            if isinstance(item, dict) and item.get("id") not in existing:
+                catalog["verdicts"].append(item)
+                existing.add(item.get("id"))
+        existing_g = {item.get("id") for item in catalog["global_intents"]}
+        for item in profile.get("global_intents") or []:
+            if isinstance(item, dict) and item.get("id") not in existing_g:
+                catalog["global_intents"].append(item)
+                existing_g.add(item.get("id"))
+
+    catalog["appliedProfiles"] = applied
+    catalog["availableProfiles"] = {
+        key: value.get("label_zh") or key
+        for key, value in available.items()
+        if isinstance(value, dict) and not key.startswith("_")
+    }
+    return catalog
 
 
 def derive_recommendations(issues: list[dict], catalogs: dict) -> dict:
@@ -279,6 +445,48 @@ def build_app(project: Path, state: dict):
         spec = read_json(project / "spec.json", default={})
         return spec if isinstance(spec, dict) else {}
 
+    def current_styles() -> dict:
+        """解析当前生效的完整样式（内置默认 ← 偏好 ← 规格快照）。"""
+        from wm_styles import resolve_styles
+
+        return resolve_styles(load_preferences(), current_spec())
+
+    def load_capability() -> dict:
+        """样式层可配项的能力说明（供前端做控件与提示）。"""
+        return {
+            "fontRoles": {
+                "body": "正文",
+                "heading": "章节标题",
+                "title": "文档主标题",
+                "caption": "图表题注",
+                "code": "行内代码",
+                "tableHeader": "表头",
+                "tableBody": "表格正文",
+                "footer": "页脚",
+            },
+            "paragraphRoles": {
+                "body": "正文段落",
+                "title": "文档主标题",
+                "heading1": "一级标题",
+                "heading2": "二级标题",
+                "heading3": "三级标题",
+                "list": "列表项",
+                "quote": "引用块",
+                "caption": "图表题注",
+                "math": "块级公式",
+                "tableCell": "表格单元格",
+                "footer": "页脚",
+            },
+            "tableStyles": {"threeLine": "三线表", "grid": "全框线", "plain": "无线"},
+            "lineSpacingRules": {
+                "multiple": "倍数行距",
+                "exactly": "固定值（磅）",
+                "atLeast": "最小值（磅）",
+                "single": "单倍",
+            },
+            "alignments": {"left": "左对齐", "center": "居中", "right": "右对齐", "justify": "两端对齐"},
+        }
+
     def current_issues(blocks):
         preferences = load_preferences()
         spec = current_spec()
@@ -326,16 +534,36 @@ def build_app(project: Path, state: dict):
         result = current_issues(blocks)
         state["lastCheck"] = time.time()
 
-        payload_blocks = [
-            {
-                "line": b["line"],
-                "kind": b["kind"],
-                "level": b.get("level"),
-                "text": b["text"],
-                "raw": b["raw"],
+        resolved = current_styles()
+        payload_blocks = []
+        seen_h1 = False
+        for block in blocks:
+            # 第一个 1 级标题是文档主标题，用 title 角色而不是 heading1
+            is_doc_title = False
+            if block["kind"] == "heading" and (block.get("level") or 1) == 1 and not seen_h1:
+                is_doc_title = True
+                seen_h1 = True
+            elif block["kind"] == "heading" and (block.get("level") or 1) == 1:
+                seen_h1 = True
+
+            row = {
+                "line": block["line"],
+                "kind": block["kind"],
+                "level": block.get("level"),
+                "text": block["text"],
+                "raw": block["raw"],
+                "isDocTitle": is_doc_title,
             }
-            for b in blocks
-        ]
+            # 段落级样式覆盖由 draft_model 直接挂在块上（它认识 `<!-- style: -->`
+            # 指令并会跳过那行），这里不用再算行号偏移。
+            own_override = block.get("styleOverride") if isinstance(block.get("styleOverride"), dict) else {}
+            if own_override:
+                row["styleOverride"] = own_override
+
+            role = paragraph_role_of(block, is_doc_title)
+            row["styleRole"] = role
+            row["style"] = describe_role(resolved, role, own_override)
+            payload_blocks.append(row)
 
         issues = result["p0"] + result["p1"]
         title = current_spec().get("title")
@@ -355,31 +583,221 @@ def build_app(project: Path, state: dict):
             }
         )
 
+    # ── 样式（查看与调整） ────────────────────────────────────────────────
+
+    @app.route("/api/styles")
+    def styles():
+        """当前生效的完整样式（解析后的最终值，不是原始偏好）。
+
+        审阅界面的「样式」面板据此渲染控件。返回的是**已合并**的结果
+        （内置默认 ← 偏好 ← 规格快照），所以看到的就是构建时会用的值。
+
+        同时带上**本机字体清单**：字体字段必须是可搜索的下拉选择，让用户从
+        装了的字体里挑。纯文本框要人凭空记住族名，拼错一个字母就静默回退。
+        """
+        resolved = current_styles()
+        try:
+            from fonts import family_candidates
+
+            font_catalog = family_candidates()
+        except Exception as exc:  # noqa: BLE001 - 字体枚举失败不该让样式面板打不开
+            font_catalog = {"ok": False, "fonts": [], "error": str(exc)[:160]}
+
+        return jsonify(
+            {
+                "ok": True,
+                "baseSizePt": resolved["baseSizePt"],
+                "fonts": resolved["fonts"],
+                "paragraphs": resolved["paragraphs"],
+                "tables": resolved["tables"],
+                "textStyles": resolved["textStyles"],
+                "document": resolved["document"],
+                "capability": load_capability(),
+                "fontCatalog": font_catalog,
+            }
+        )
+
+    @app.route("/api/styles/defaults")
+    def style_defaults():
+        """内置默认值，供前端显示"改过哪些项"。"""
+        from wm_styles import (
+            DEFAULT_DOCUMENT,
+            DEFAULT_FONTS,
+            DEFAULT_PARAGRAPHS,
+            DEFAULT_TABLES,
+            DEFAULT_TEXT_STYLES,
+        )
+
+        return jsonify(
+            {
+                "ok": True,
+                "fonts": DEFAULT_FONTS,
+                "paragraphs": DEFAULT_PARAGRAPHS,
+                "tables": DEFAULT_TABLES,
+                "textStyles": DEFAULT_TEXT_STYLES,
+                "document": DEFAULT_DOCUMENT,
+            }
+        )
+
+    @app.route("/api/styles/set", methods=["POST"])
+    def styles_set():
+        """改样式：写进偏好库，并同步当前项目的样式快照。
+
+        为什么要同时改 spec
+        -------------------
+        `spec.styleSnapshot` 是 `freeze` 那一刻的版式快照，优先级高于偏好
+        （设计意图：老项目不受后续偏好变更影响）。但用户在审阅台里改样式，
+        期望是"这份文档就要变成这样" —— 只写偏好会发现**改了没生效**，
+        因为快照还在压着。
+
+        所以两条路一起走：
+        - 写偏好：影响以后的新项目；
+        - 写当前项目的 styleSnapshot：让正在改的这份文档立刻跟上。
+
+        `scope=preferences`（默认）只写偏好 + 本项目；`scope=spec` 只写本项目。
+        """
+        payload = request.get_json(silent=True) or {}
+        patch = payload.get("patch")
+        scope = str(payload.get("scope") or "preferences")
+
+        if not isinstance(patch, dict) or not patch:
+            return jsonify({"ok": False, "error": "patch 必须是非空对象"}), 400
+
+        # 只接受样式层白名单，避免任意键写进偏好库
+        allowed = {"fonts", "paragraphs", "tables", "textStyles", "document", "formatting"}
+        unknown = [k for k in patch if k not in allowed]
+        if unknown:
+            return jsonify({"ok": False, "error": f"不认识的样式层：{', '.join(unknown)}"}), 400
+
+        from wm_styles import resolve_styles
+
+        merged = load_preferences()
+        if scope != "spec":
+            merged = deep_merge(merged, patch)
+            write_json(
+                preferences_path(),
+                {
+                    "schemaVersion": 1,
+                    "updatedAt": datetime.now(timezone.utc).isoformat(),
+                    "values": merged,
+                },
+            )
+
+        # 当前项目的样式快照同步
+        spec = current_spec()
+        spec_updated = False
+        if isinstance(spec, dict) and spec:
+            resolved = resolve_styles(merged, spec)
+            # 把补丁直接叠到快照上：快照是"这份文档的最终值"，补丁就是最新决定
+            snapshot = spec.get("styleSnapshot")
+            snapshot = snapshot if isinstance(snapshot, dict) else {}
+            for layer, value in patch.items():
+                if layer == "formatting":
+                    continue
+                if isinstance(value, dict) and isinstance(snapshot.get(layer), dict):
+                    snapshot[layer] = deep_merge(snapshot[layer], value)
+                else:
+                    snapshot[layer] = value
+            # baseSizePt 若随 formatting.bodySizePt 变化，一并更新
+            base = snapshot.get("baseSizePt")
+            if not isinstance(base, (int, float)):
+                snapshot["baseSizePt"] = resolved["baseSizePt"]
+            spec["styleSnapshot"] = snapshot
+            write_json(project / "spec.json", spec)
+            spec_updated = True
+
+        state["lastCheck"] = time.time()
+        return jsonify(
+            {
+                "ok": True,
+                "scope": scope,
+                "specUpdated": spec_updated,
+                "path": str(preferences_path()),
+                "note": "已保存。重新构建（word_build）后生效。",
+            }
+        )
+
+    @app.route("/api/styles/reset", methods=["POST"])
+    def styles_reset():
+        """把某一层恢复成内置默认（从偏好与本项目快照里都删掉）。"""
+        payload = request.get_json(silent=True) or {}
+        layer = str(payload.get("layer") or "")
+        allowed = {"fonts", "paragraphs", "tables", "textStyles", "document", "formatting"}
+        if layer not in allowed:
+            return jsonify({"ok": False, "error": f"layer 必须是：{', '.join(sorted(allowed))}"}), 400
+
+        current = load_preferences()
+        current.pop(layer, None)
+        write_json(
+            preferences_path(),
+            {
+                "schemaVersion": 1,
+                "updatedAt": datetime.now(timezone.utc).isoformat(),
+                "values": current,
+            },
+        )
+
+        # 快照里也要去掉，否则恢复默认在当前项目上不生效
+        spec = current_spec()
+        if isinstance(spec, dict) and isinstance(spec.get("styleSnapshot"), dict):
+            spec["styleSnapshot"].pop(layer, None)
+            write_json(project / "spec.json", spec)
+
+        return jsonify({"ok": True, "layer": layer, "note": "已恢复该层的内置默认。"})
+
     @app.route("/api/pages")
     def pages():
-        """渲染页清单：让审阅者能边看真实排版边改字。
+        """渲染页清单 + **过期判定**。
 
-        为什么要有这个
-        --------------
-        审阅界面此前只有 Markdown 三栏：用户改的是文字，但看不到文字最终排成
-        什么样。字体回退、表格错位、标题孤行这些**只有看图才能发现**的问题，
-        在纯文本界面里永远不会被发现，而它们正是交付时最常被打回的原因。
+        为什么必须报过期
+        ----------------
+        左下的排版预览来自**上一次构建产物**（output.pdf），中间是 draft.md 的
+        实时文本。用户在界面里改字、或 AI 在外部改了稿，预览都不会自动跟着变 ——
+        两边于是不一致，而界面此前完全不提示。
 
-        返回 `availability` 说明三种状态，前端据此给不同提示：
-        - `ok`：有渲染页，可正常预览；
-        - `no-render`：还没跑过 word_render；
-        - `no-libreoffice`：环境缺 LibreOffice，渲染闸门跳过。
+        这比"没有预览"更危险：用户以为看到的就是当前排版，据此判断"没问题"，
+        而实际稿子已经变了。所以这里对比两个 mtime：
+        - `draft.md` 修改时间
+        - `output.pdf` 生成时间
+        draft 更新 → `stale: true`，前端必须显式提示"预览是旧的"。
         """
         render_dir = project / "render"
         pages_dir = render_dir / "pages"
         shots = sorted(pages_dir.glob("*.png")) if pages_dir.is_dir() else []
         pdf = render_dir / "output.pdf"
+        docx = project / "output.docx"
+        draft = project / "draft.md"
+
+        def mtime_of(path: Path) -> float | None:
+            try:
+                return path.stat().st_mtime
+            except OSError:
+                return None
+
+        draft_mtime = mtime_of(draft)
+        pdf_mtime = mtime_of(pdf)
+        docx_mtime = mtime_of(docx)
+
+        # 过期判据：草稿比渲染产物新（留 1 秒容差，避免同秒写入误判）
+        stale = False
+        stale_reason = ""
+        if draft_mtime is not None and pdf_mtime is not None and draft_mtime > pdf_mtime + 1:
+            stale = True
+            stale_reason = "draft.md 在渲染之后被修改过"
+        elif docx_mtime is not None and pdf_mtime is not None and docx_mtime > pdf_mtime + 1:
+            stale = True
+            stale_reason = "output.docx 在渲染之后被重新构建过"
 
         payload = {
             "ok": True,
             "availability": "ok" if shots else "no-render",
             "count": len(shots),
             "pdf": str(pdf) if pdf.is_file() else None,
+            "draftMtime": draft_mtime,
+            "pdfMtime": pdf_mtime,
+            "docxMtime": docx_mtime,
+            "stale": stale,
+            "staleReason": stale_reason,
             "pages": [
                 {
                     "index": index + 1,
@@ -391,9 +809,77 @@ def build_app(project: Path, state: dict):
                 for index, shot in enumerate(shots)
             ],
         }
-        if not shots:
+        if stale:
+            payload["hint"] = "预览是旧版。点「重建」把最新稿子重新构建并渲染。"
+        elif not shots:
             payload["hint"] = "跑一次 word_render 就能在这里看到逐页排版预览。"
         return jsonify(payload)
+
+    @app.route("/api/rebuild", methods=["POST"])
+    def rebuild():
+        """重建 + 渲染：把 draft.md 的最新内容反映到预览里。
+
+        为什么要由界面触发
+        ------------------
+        预览过期时，用户唯一的办法是回到对话里让 AI 跑 `word_build` +
+        `word_render`。这让"边改边看"变成一次跨进程往返。这里直接调那两个
+        脚本，界面里一键完成。
+
+        构建失败不抛异常，而是把错误原样带回给前端 —— 稿子写坏了（比如
+        表格语法断裂）时，用户需要看到具体报错，而不是一个静默的 500。
+        """
+        import subprocess
+
+        scripts = Path(__file__).resolve().parent
+        python = sys.executable
+        steps = []
+
+        for script, args in (
+            ("build_docx.py", ["--project", str(project)]),
+            ("render.py", ["--project", str(project), "--dpi", "110"]),
+        ):
+            script_path = scripts / script
+            if not script_path.is_file():
+                return jsonify({"ok": False, "error": f"找不到 {script}", "steps": steps}), 500
+            try:
+                completed = subprocess.run(
+                    [python, str(script_path), *args],
+                    capture_output=True,
+                    timeout=300,
+                    env={
+                        **os.environ,
+                        "PYTHONIOENCODING": "utf-8",
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                    },
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                steps.append({"script": script, "ok": False, "error": str(exc)[:200]})
+                return jsonify({"ok": False, "error": f"{script} 执行失败", "steps": steps}), 500
+
+            stdout = (completed.stdout or b"").decode("utf-8", errors="replace")
+            stderr = (completed.stderr or b"").decode("utf-8", errors="replace")
+            steps.append(
+                {
+                    "script": script,
+                    "ok": completed.returncode == 0,
+                    "exitCode": completed.returncode,
+                    "stdout": stdout[-2000:],
+                    "stderr": stderr[-2000:],
+                }
+            )
+            # build 失败时不必再跑 render
+            if completed.returncode != 0:
+                return jsonify(
+                    {
+                        "ok": False,
+                        "error": f"{script} 失败（退出码 {completed.returncode}）",
+                        "steps": steps,
+                    }
+                )
+
+        state["lastCheck"] = time.time()
+        return jsonify({"ok": True, "steps": steps, "note": "已重建并重新渲染。"})
 
     @app.route("/render/pages/<path:name>")
     def render_page(name: str):
@@ -409,6 +895,62 @@ def build_app(project: Path, state: dict):
         if not pages_dir.is_dir():
             return jsonify({"ok": False, "error": "还没有渲染产物"}), 404
         return send_from_directory(str(pages_dir), name, max_age=0)
+
+    @app.route("/api/toc")
+    def toc():
+        """目录内容与来源说明。
+
+        为什么单独一个端点
+        ------------------
+        目录**不在 draft.md 里** —— 它是构建时按 1~3 级标题生成的域。所以：
+        - 用户在正文里加了一节，目录要等重建才更新；
+        - 目录条目的**顺序与措辞由标题决定**，想改目录就得改标题；
+        - 想让某一节不进目录，只能把它的级别降到 4 级以上。
+
+        界面要把这件事说明白，否则用户会去找"改目录"的按钮而找不到。这里
+        返回实际会出现在目录里的条目（与构建时同一套过滤规则：跳过第一个
+        1 级标题 = 文档主标题），以及每条对应的源码行号，方便点击跳转。
+        """
+        blocks = current_blocks()
+        entries = []
+        skip_first_h1 = True
+        for block in blocks:
+            if block["kind"] != "heading":
+                continue
+            level = block.get("level") or 1
+            if level > 3:
+                continue
+            if level == 1 and skip_first_h1:
+                skip_first_h1 = False
+                continue
+            entries.append(
+                {
+                    "level": level,
+                    "text": block["text"],
+                    "line": block["line"],
+                    "inToc": True,
+                }
+            )
+
+        spec = current_spec()
+        doc_cfg = (spec.get("styleSnapshot") or {}).get("document") or {}
+        toc_enabled = doc_cfg.get("tocEnabled", True) is not False
+        toc_depth = doc_cfg.get("tocDepth", 3)
+
+        return jsonify(
+            {
+                "ok": True,
+                "enabled": toc_enabled,
+                "depth": toc_depth,
+                "count": len(entries),
+                "entries": entries,
+                "note": (
+                    "目录由正文里的 1~3 级标题生成，不单独存储。"
+                    "改标题即改目录；某节不想进目录，把它降为 4 级标题。"
+                ),
+                "hint": "目录在重新构建时才会更新到预览里。" if toc_enabled else "当前设置里目录已关闭。",
+            }
+        )
 
     @app.route("/api/page-map")
     def page_map():
@@ -469,6 +1011,85 @@ def build_app(project: Path, state: dict):
             }
         )
 
+    @app.route("/api/paragraph-style", methods=["POST"])
+    def paragraph_style():
+        """给**某一段**单独设格式（写进 draft.md 的样式指令，不碰同类段落）。
+
+        为什么要有这个
+        --------------
+        样式面板改的是**角色**（所有正文段落一起变）。但真实需求经常是"就这一段
+        要居中""这一段要缩小一号"，属于一次性调整，不该污染同类段落。
+
+        实现方式是在 draft.md 里该段上方插一行：
+
+            <!-- style: {"alignment": "center", "fontSizePt": 14} -->
+
+        这行是 HTML 注释，渲染成 HTML 时不可见，Markdown 本身也会忽略它；构建时
+        由 `build_docx.py` 识别并只作用于紧邻的那一个块。这样样式信息就**和文本
+        存在一起**，而不是散落在另一个 JSON 里 —— 用户拿 draft.md 到别处也不会
+        丢掉格式。
+        """
+        payload = request.get_json(silent=True) or {}
+        line = payload.get("line")
+        spec_patch = payload.get("style")
+
+        if not isinstance(line, int):
+            return jsonify({"ok": False, "error": "line 必须是整数"}), 400
+        if spec_patch is not None and not isinstance(spec_patch, dict):
+            return jsonify({"ok": False, "error": "style 必须是对象或 null"}), 400
+
+        draft = project / "draft.md"
+        if not draft.is_file():
+            return jsonify({"ok": False, "error": "draft.md 不存在"}), 400
+
+        original = draft_model.source_text(draft)
+        lines = original.split("\n")
+        if line < 1 or line > len(lines):
+            return jsonify({"ok": False, "error": f"第 {line} 行不存在"}), 404
+
+        # 目标行必须是非空内容行（指令要插在它**上一行**）
+        target_index = line - 1
+        if lines[target_index].strip() == "":
+            return jsonify({"ok": False, "error": "目标行是空行，请选中正文段落"}), 400
+
+        # 上一行若已是样式指令，先删掉（覆盖式更新）
+        existing_index = None
+        if target_index > 0 and STYLE_DIRECTIVE.match(lines[target_index - 1].strip()):
+            existing_index = target_index - 1
+
+        new_lines = list(lines)
+        if existing_index is not None:
+            new_lines.pop(existing_index)
+            target_index -= 1
+
+        if spec_patch:
+            directive = "<!-- style: " + json.dumps(spec_patch, ensure_ascii=False, sort_keys=True) + " -->"
+            new_lines.insert(target_index, directive)
+            # ⚠ 插入指令后，被它修饰的段落**行号会 +1**。前端如果还按旧行号
+            # 重新拉取，会选中另一段（踩过：指令落到上一段、效果却显示在下一段）。
+            # 这里把新行号带回去，让前端能正确重新定位。
+            new_line_number = target_index + 1
+        else:
+            new_line_number = target_index + 1
+
+        updated = "\n".join(new_lines)
+        tmp = draft.with_suffix(draft.suffix + ".tmp")
+        tmp.write_text(updated, encoding="utf-8")
+        os.replace(tmp, draft)
+
+        state["lastCheck"] = time.time()
+        return jsonify(
+            {
+                "ok": True,
+                "line": line,
+                "newLine": new_line_number,
+                "applied": bool(spec_patch),
+                "removed": spec_patch is None or spec_patch == {},
+                "mtime": draft_mtime(),
+                "note": "已写入 draft.md 的段落样式指令。重新构建后生效。",
+            }
+        )
+
     @app.route("/api/mtime")
     def mtime_only():
         """轻量轮询端点：只回 draft.md 的 mtime，不重跑检查。
@@ -482,11 +1103,40 @@ def build_app(project: Path, state: dict):
     @app.route("/api/catalogs")
     def catalogs():
         """完整选项清单 + 推荐标记（前端渲染 chips 用）。"""
-        catalog = load_catalogs()
+        # 项目可以在 spec 里声明 `catalogsProfiles: ["academic"]` 来追加
+        # 学科专属选项；没写就是纯通用清单。
+        spec = current_spec()
+        profiles = spec.get("catalogsProfiles")
+        profiles = [p for p in profiles if isinstance(p, str)] if isinstance(profiles, list) else []
+        catalog = load_catalogs(profiles)
         blocks = current_blocks()
         result = current_issues(blocks)
         recommendations = derive_recommendations(result["p0"] + result["p1"], catalog)
         return jsonify({**catalog, "recommendations": recommendations})
+
+    @app.route("/api/catalogs/profiles", methods=["POST"])
+    def set_catalog_profiles():
+        """启用/停用学科专属选项（写进本项目 spec）。
+
+        单独一个端点而不是塞进样式接口：这是**审阅辅助选项**的开关，
+        与版式无关，混在一起会让"样式设置"名不副实。
+        """
+        payload = request.get_json(silent=True) or {}
+        profiles = payload.get("profiles")
+        if not isinstance(profiles, list):
+            return jsonify({"ok": False, "error": "profiles 必须是数组"}), 400
+
+        available = load_catalogs([]).get("availableProfiles") or {}
+        unknown = [p for p in profiles if isinstance(p, str) and p not in available]
+        if unknown:
+            return jsonify({"ok": False, "error": f"未定义的 profile：{', '.join(unknown)}"}), 400
+
+        spec = current_spec()
+        if not isinstance(spec, dict) or not spec:
+            return jsonify({"ok": False, "error": "项目还没有 spec，先跑 word_spec init"}), 400
+        spec["catalogsProfiles"] = [p for p in profiles if isinstance(p, str)]
+        write_json(project / "spec.json", spec)
+        return jsonify({"ok": True, "profiles": spec["catalogsProfiles"], "available": available})
 
     @app.route("/api/decisions")
     def decisions():

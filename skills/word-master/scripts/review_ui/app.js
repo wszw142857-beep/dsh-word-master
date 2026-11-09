@@ -27,7 +27,16 @@ const state = {
     driftPending: false,
     pages: [],          // 渲染页 [{index, name, url}]
     pagesAvailability: 'no-render',
+    pagesStale: false,
+    pagesStaleReason: '',
     pageMap: {},        // 段落行号 → 页码
+    styles: null,       // /api/styles 的完整结果
+    styleDefaults: null,
+    styleDraft: null,   // 面板里改动中的样式（保存前）
+    styleTab: 'fonts',
+    styleDirty: false,
+    paraTarget: null,   // 段落级样式面板正在编辑的块
+    paraDraft: {},      // 该段的样式覆盖草稿
 };
 
 const POLL_MS = 2000;  // 对齐 ppt-master svg_editor 的轮询节奏
@@ -196,7 +205,10 @@ async function loadPages() {
         const data = await fetch('/api/pages').then((r) => r.json());
         state.pages = Array.isArray(data.pages) ? data.pages : [];
         state.pagesAvailability = data.availability || 'no-render';
+        state.pagesStale = data.stale === true;
+        state.pagesStaleReason = data.staleReason || '';
         renderPageStrip();
+        renderStaleBanner();
         if (state.pages.length > 0) {
             const map = await fetch('/api/page-map').then((r) => r.json()).catch(() => null);
             state.pageMap = (map && map.mapping) || {};
@@ -207,6 +219,95 @@ async function loadPages() {
         state.pagesAvailability = 'no-render';
         renderPageStrip();
     }
+}
+
+/**
+ * 预览过期横幅。
+ *
+ * 左下的页预览来自上一次构建的 PDF，中间的正文是实时 draft.md。改稿后预览
+ * 不会自己变 —— 不提示的话，用户会看着旧排版判断"没问题"，而实际稿子已经
+ * 不同了。这比没有预览更危险，所以必须显式标出来。
+ */
+function renderStaleBanner() {
+    const banner = document.getElementById('page-stale-banner');
+    const text = document.getElementById('page-stale-text');
+    if (!state.pagesStale) {
+        banner.style.display = 'none';
+        return;
+    }
+    text.textContent = `预览是旧版（${state.pagesStaleReason || '稿子已改动'}），点「重建」更新`;
+    banner.style.display = 'flex';
+}
+
+/** 重建：把最新 draft.md 重新构建并渲染，然后刷新预览。 */
+async function rebuildAndRender() {
+    const btn = document.getElementById('btn-rebuild');
+    const old = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '构建中…';
+    try {
+        const res = await post('/api/rebuild', {});
+        if (!res || !res.ok) {
+            const detail = (res?.steps || [])
+                .filter((s) => !s.ok)
+                .map((s) => `${s.script}\n${s.stderr || s.stdout || ''}`)
+                .join('\n\n');
+            toast('重建失败：' + (res?.error || '未知错误'), 6000);
+            if (detail) console.error(detail);
+            // 把错误也写进横幅，免得用户只看到一句 toast
+            const banner = document.getElementById('page-stale-banner');
+            document.getElementById('page-stale-text').textContent =
+                '重建失败：' + (res?.error || '未知错误') + '（详见控制台）';
+            banner.style.display = 'flex';
+            return;
+        }
+        await loadPages();
+        await loadCheck();
+        await loadToc();
+        toast('已重建，预览已更新');
+    } catch (e) {
+        toast('重建请求失败：' + e.message, 5000);
+    } finally {
+        btn.disabled = false;
+        btn.textContent = old;
+    }
+}
+
+/** 目录条目：说明它来自标题、以及每条对应的源码位置。 */
+async function loadToc() {
+    const box = document.getElementById('toc-entries');
+    if (!box) return;
+    let data;
+    try {
+        data = await fetch('/api/toc').then((r) => r.json());
+    } catch {
+        data = null;
+    }
+    if (!data || !data.ok) {
+        box.innerHTML = '<div class="toc-empty">读不到目录信息</div>';
+        return;
+    }
+    document.getElementById('toc-count').textContent = data.enabled ? `${data.count} 条` : '已关闭';
+
+    box.innerHTML = '';
+    if (!data.enabled) {
+        box.innerHTML = '<div class="toc-empty">当前设置里目录已关闭</div>';
+        document.getElementById('toc-note').textContent = '可在「样式 → 文档」里打开';
+        return;
+    }
+    if (data.entries.length === 0) {
+        box.innerHTML = '<div class="toc-empty">还没有 1~3 级标题</div>';
+    }
+    for (const entry of data.entries) {
+        const row = el('div', 'toc-entry');
+        row.style.paddingLeft = `${(entry.level - 1) * 10 + 2}px`;
+        row.appendChild(el('span', 'toc-level', `h${entry.level}`));
+        row.appendChild(el('span', 'toc-text', entry.text));
+        row.title = `源码第 ${entry.line} 行 · 点此跳到正文`;
+        row.addEventListener('click', () => selectBlock(entry.line, true));
+        box.appendChild(row);
+    }
+    document.getElementById('toc-note').textContent = data.note || '';
 }
 
 // ── 中栏：正文纸面 ────────────────────────────────────────────────────────
@@ -324,6 +425,9 @@ function renderSelectionPanel(line) {
     box.classList.remove('empty');
     box.textContent = block.text.slice(0, 160) || '(空段落)';
 
+    // 这一段会被排成什么样 —— 审阅时看不见版式就只能改字，改不了观感
+    renderSelectedStyle(block);
+
     const props = document.getElementById('element-props');
     const lineIssues = issuesFor(block.line);
     const kindLabel = {
@@ -336,8 +440,14 @@ function renderSelectionPanel(line) {
     }[block.kind] || block.kind;
 
     props.style.display = 'block';
+    // 显示"第 N 段"而不是"第 N 行"：Markdown 段落之间有空行，源码行号总是
+    // 1、3、5 跳着走，和左侧"共 M 段"对不上，看着像 bug。这里给连续的段落
+    // 序号（1..M），源码行号放 title 里备查 —— 回写 draft.md 用的仍是行号，
+    // 所以两者都要保留。
+    const seq = blockSeq(block.line);
+    const total = state.blocks.length;
     props.innerHTML =
-        `<span>第 ${block.line} 行</span>` +
+        `<span title="源码第 ${block.line} 行">第 ${seq} / ${total} 段</span>` +
         `<span>${esc(kindLabel)}</span>` +
         (lineIssues.length > 0 ? `<span>${lineIssues.length} 个问题</span>` : '');
 
@@ -349,6 +459,618 @@ function renderSelectionPanel(line) {
     const readonly = block.kind === 'math' || block.kind === 'table';
     document.getElementById('annotation-input').style.display = readonly ? 'none' : 'block';
     if (!readonly) paintChips();
+}
+
+// ── 样式：段落级展示与面板 ────────────────────────────────────────────────
+
+const ROLE_LABELS = {
+    title: '文档主标题',
+    heading1: '一级标题',
+    heading2: '二级标题',
+    heading3: '三级标题',
+    body: '正文段落',
+    list: '列表项',
+    quote: '引用块',
+    caption: '图表题注',
+    math: '块级公式',
+    tableCell: '表格单元格',
+    footer: '页脚',
+};
+
+/** 在右栏显示选中段落的样式角色与摘要。 */
+function renderSelectedStyle(block) {
+    const box = document.getElementById('element-style');
+    if (!state.styles) {
+        box.style.display = 'none';
+        return;
+    }
+    const role = block.styleRole || 'body';
+    const style = block.style || {};
+
+    document.getElementById('style-role').textContent = ROLE_LABELS[role] || role;
+    document.getElementById('style-summary').textContent = style.summary || '—';
+
+    // 这一段有自己的覆盖时标出来，否则用户看到摘要变了却不知道为什么
+    const badge = document.getElementById('style-override-badge');
+    badge.style.display = style.hasOverride ? 'inline-block' : 'none';
+
+    box.style.display = 'block';
+
+    // 「改这一类」→ 样式面板，跳到该角色
+    document.getElementById('btn-edit-style').onclick = () => {
+        const tab = role === 'tableCell' ? 'tables' : 'paragraphs';
+        openStylePanel(tab, role === 'tableCell' ? 'tables' : role);
+    };
+
+    // 「只改这一段」→ 段落级面板
+    document.getElementById('btn-para-style').onclick = () => openParaStylePanel(block);
+}
+
+// ── 段落级样式（只影响这一段） ────────────────────────────────────────────
+
+const PARA_OVERRIDE_FIELDS = [
+    { key: 'fontSizePt', label: '字号(磅)', type: 'number', step: 0.5, hint: '留空则用该类的字号' },
+    { key: 'alignment', label: '对齐', type: 'select', options: [
+        { value: '', label: '（用默认）' },
+        { value: 'left', label: '左对齐' },
+        { value: 'center', label: '居中' },
+        { value: 'right', label: '右对齐' },
+        { value: 'justify', label: '两端对齐' },
+    ]},
+    { key: 'lineSpacingRule', label: '行距类型', type: 'select', options: [
+        { value: '', label: '（用默认）' },
+        { value: 'multiple', label: '倍数行距' },
+        { value: 'exactly', label: '固定值(磅)' },
+        { value: 'atLeast', label: '最小值(磅)' },
+        { value: 'single', label: '单倍' },
+    ]},
+    { key: 'lineSpacing', label: '行距值', type: 'number', step: 0.05 },
+    { key: 'firstLineIndentChars', label: '首行缩进(字)', type: 'number', step: 0.5 },
+    { key: 'leftIndentPt', label: '左缩进(磅)', type: 'number', step: 1 },
+    { key: 'rightIndentPt', label: '右缩进(磅)', type: 'number', step: 1 },
+    { key: 'hangingIndentPt', label: '悬挂缩进(磅)', type: 'number', step: 1 },
+    { key: 'spaceBeforePt', label: '段前(磅)', type: 'number', step: 1 },
+    { key: 'spaceAfterPt', label: '段后(磅)', type: 'number', step: 1 },
+    { key: 'bold', label: '加粗', type: 'checkbox' },
+    { key: 'pageBreakBefore', label: '段前分页', type: 'checkbox' },
+];
+
+function openParaStylePanel(block) {
+    state.paraTarget = block;
+    state.paraDraft = { ...(block.styleOverride || {}) };
+
+    document.getElementById('para-style-quote').textContent =
+        block.text.slice(0, 120) || '(空段落)';
+    document.getElementById('para-style-panel').style.display = 'flex';
+    renderParaStyleFields();
+}
+
+function closeParaStylePanel() {
+    document.getElementById('para-style-panel').style.display = 'none';
+    state.paraTarget = null;
+    state.paraDraft = {};
+}
+
+function renderParaStyleFields() {
+    const body = document.getElementById('para-style-body');
+    body.innerHTML = '';
+    const draft = state.paraDraft || {};
+
+    for (const field of PARA_OVERRIDE_FIELDS) {
+        const row = el('label', 'style-field');
+        row.appendChild(el('span', 'style-field-label', field.label));
+        const current = draft[field.key];
+
+        let input;
+        if (field.type === 'select') {
+            input = document.createElement('select');
+            for (const opt of field.options) {
+                const o = document.createElement('option');
+                o.value = opt.value;
+                o.textContent = opt.label;
+                if (String(current ?? '') === opt.value) o.selected = true;
+                input.appendChild(o);
+            }
+            input.addEventListener('change', () => {
+                if (input.value === '') delete state.paraDraft[field.key];
+                else state.paraDraft[field.key] = input.value;
+            });
+        } else if (field.type === 'checkbox') {
+            input = document.createElement('input');
+            input.type = 'checkbox';
+            input.checked = current === true;
+            input.addEventListener('change', () => {
+                if (input.checked) state.paraDraft[field.key] = true;
+                else delete state.paraDraft[field.key];
+            });
+        } else {
+            input = document.createElement('input');
+            input.type = 'number';
+            if (field.step) input.step = String(field.step);
+            input.value = current ?? '';
+            input.placeholder = '用默认';
+            input.addEventListener('change', () => {
+                const raw = input.value.trim();
+                if (raw === '') delete state.paraDraft[field.key];
+                else state.paraDraft[field.key] = Number(raw);
+            });
+        }
+        if (field.hint) row.title = field.hint;
+        row.appendChild(input);
+        body.appendChild(row);
+    }
+}
+
+async function saveParaStyle() {
+    const block = state.paraTarget;
+    if (!block) return;
+    const patch = Object.keys(state.paraDraft || {}).length > 0 ? state.paraDraft : null;
+    const res = await post('/api/paragraph-style', { line: block.line, style: patch });
+    if (!res || !res.ok) {
+        toast('保存失败：' + (res?.error || '未知错误'));
+        return;
+    }
+    closeParaStylePanel();
+    toast('已保存这一段。点「重建」查看效果。');
+    await loadCheck();
+    await loadPages();
+}
+
+async function clearParaStyle() {
+    const block = state.paraTarget;
+    if (!block) return;
+    const res = await post('/api/paragraph-style', { line: block.line, style: null });
+    if (!res || !res.ok) {
+        toast('清除失败：' + (res?.error || '未知错误'));
+        return;
+    }
+    state.paraDraft = {};
+    renderParaStyleFields();
+    toast('已恢复该类默认样式。点「重建」查看效果。');
+    await loadCheck();
+    await loadPages();
+}
+
+/** 打开样式面板。`tab` 指定标签页，`focusRole` 指定滚到哪个角色。 */
+async function openStylePanel(tab = 'fonts', focusRole = null) {
+    const panel = document.getElementById('style-panel');
+    panel.style.display = 'flex';
+    if (!state.styles) {
+        await loadStyles();
+    }
+    setStyleTab(tab || state.styleTab);
+    if (focusRole) {
+        // 等一帧让 DOM 落地再滚动
+        requestAnimationFrame(() => {
+            const node = document.querySelector(`[data-role="${focusRole}"]`);
+            if (node) {
+                node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                node.classList.add('flash');
+                setTimeout(() => node.classList.remove('flash'), 1200);
+            }
+        });
+    }
+}
+
+function closeStylePanel() {
+    if (state.styleDirty) {
+        if (!confirm('有未保存的样式改动，确定关闭？')) return;
+    }
+    document.getElementById('style-panel').style.display = 'none';
+    state.styleDirty = false;
+    updateStyleSaveButton();
+}
+
+async function loadStyles() {
+    const [styles, defaults] = await Promise.all([
+        fetch('/api/styles').then((r) => r.json()).catch(() => null),
+        fetch('/api/styles/defaults').then((r) => r.json()).catch(() => null),
+    ]);
+    if (!styles || !styles.ok) {
+        toast('读不到样式配置');
+        return;
+    }
+    state.styles = styles;
+    state.styleDefaults = defaults;
+    state.fontCatalog = styles.fontCatalog || { fonts: [] };
+    state.styleDraft = JSON.parse(JSON.stringify({
+        fonts: styles.fonts,
+        paragraphs: styles.paragraphs,
+        tables: styles.tables,
+        textStyles: styles.textStyles,
+        document: styles.document,
+    }));
+    renderStyleTab();
+}
+
+function setStyleTab(tab) {
+    state.styleTab = tab;
+    for (const node of document.querySelectorAll('.style-tab')) {
+        node.classList.toggle('active', node.dataset.tab === tab);
+    }
+    renderStyleTab();
+}
+
+/** 把某层的当前值与默认值对比，判断该项是否被改过。 */
+function isOverridden(layer, path) {
+    const defaults = state.styleDefaults?.[layer];
+    if (!defaults) return false;
+    const got = path.reduce((acc, key) => (acc == null ? undefined : acc[key]), state.styleDraft?.[layer]);
+    const want = path.reduce((acc, key) => (acc == null ? undefined : acc[key]), defaults);
+    return JSON.stringify(got) !== JSON.stringify(want);
+}
+
+function setDraftValue(layer, path, value) {
+    let node = state.styleDraft[layer];
+    for (let i = 0; i < path.length - 1; i += 1) {
+        const key = path[i];
+        if (typeof node[key] !== 'object' || node[key] === null) node[key] = {};
+        node = node[key];
+    }
+    node[path[path.length - 1]] = value;
+    state.styleDirty = true;
+    updateStyleSaveButton();
+}
+
+function updateStyleSaveButton() {
+    const btn = document.getElementById('style-save');
+    btn.disabled = !state.styleDirty;
+    btn.textContent = state.styleDirty ? '保存' : '保存';
+}
+
+const STYLE_FIELDS = {
+    fonts: (role, value, caps) => [
+        { key: 'eastAsia', label: '中文字体', type: 'font', value: value.eastAsia, cjkOnly: true },
+        { key: 'latin', label: '西文字体', type: 'font', value: value.latin, cjkOnly: false },
+    ],
+    paragraphs: (role, value, caps) => {
+        // 字段必须覆盖 DEFAULT_PARAGRAPHS 里的**全部**可配项，否则用户在界面上
+        // 找不到的项就只能手改 JSON。早期只暴露了 8 个，漏掉左右缩进、悬挂缩进、
+        // 与下段同页、段前分页这 5 个 —— 而那些恰恰是排版时最常要调的。
+        const fields = [
+            { key: 'sizeDelta', label: '字号偏移', type: 'number', value: value.sizeDelta, step: 0.5, hint: '相对正文字号，如 +2 表示大两磅' },
+            {
+                key: 'lineSpacingRule', label: '行距类型', type: 'select', value: value.lineSpacingRule,
+                options: Object.entries(caps.lineSpacingRules).map(([k, v]) => ({ value: k, label: v })),
+            },
+            { key: 'lineSpacing', label: '行距值', type: 'number', value: value.lineSpacing, step: 0.05, hint: '倍数行距填倍数；固定/最小值填磅数' },
+            {
+                key: 'alignment', label: '对齐', type: 'select', value: value.alignment,
+                options: Object.entries(caps.alignments).map(([k, v]) => ({ value: k, label: v })),
+            },
+            { key: 'firstLineIndentChars', label: '首行缩进(字)', type: 'number', value: value.firstLineIndentChars, step: 0.5 },
+            { key: 'leftIndentPt', label: '左缩进(磅)', type: 'number', value: value.leftIndentPt, step: 1 },
+            { key: 'rightIndentPt', label: '右缩进(磅)', type: 'number', value: value.rightIndentPt, step: 1 },
+            { key: 'hangingIndentPt', label: '悬挂缩进(磅)', type: 'number', value: value.hangingIndentPt, step: 1, hint: '折行后第二行起的缩进' },
+            { key: 'spaceBeforePt', label: '段前(磅)', type: 'number', value: value.spaceBeforePt, step: 1 },
+            { key: 'spaceAfterPt', label: '段后(磅)', type: 'number', value: value.spaceAfterPt, step: 1 },
+            { key: 'bold', label: '加粗', type: 'checkbox', value: value.bold === true },
+            { key: 'keepWithNext', label: '与下段同页', type: 'checkbox', value: value.keepWithNext === true, hint: '防止标题孤零零留在页底' },
+            { key: 'pageBreakBefore', label: '段前分页', type: 'checkbox', value: value.pageBreakBefore === true },
+        ];
+        return fields.filter((f) => f.value !== undefined && f.value !== null || f.key === 'bold');
+    },
+    tables: (role, value, caps) => [
+        {
+            key: 'style', label: '表格样式', type: 'select', value: value.style,
+            options: Object.entries(caps.tableStyles).map(([k, v]) => ({ value: k, label: v })),
+        },
+        { key: 'headerFill', label: '表头底色', type: 'color', value: value.headerFill || '' },
+        { key: 'headerBold', label: '表头加粗', type: 'checkbox', value: value.headerBold === true },
+        { key: 'outerBorderSz', label: '外框线宽', type: 'number', value: value.outerBorderSz, step: 1, hint: '1/8 磅' },
+        { key: 'headerBorderSz', label: '表头线宽', type: 'number', value: value.headerBorderSz, step: 1 },
+        { key: 'cellPaddingPt', label: '单元格边距(磅)', type: 'number', value: value.cellPaddingPt, step: 0.5 },
+        {
+            key: 'numericAlign', label: '数字对齐', type: 'select', value: value.numericAlign,
+            options: [{ value: 'center', label: '居中' }, { value: 'left', label: '左' }, { value: 'right', label: '右' }],
+        },
+        { key: 'repeatHeaderRow', label: '跨页重复表头', type: 'checkbox', value: value.repeatHeaderRow === true },
+    ],
+    document: (role, value, caps) => [
+        { key: 'pageWidthCm', label: '页宽(cm)', type: 'number', value: value.pageWidthCm, step: 0.1 },
+        { key: 'pageHeightCm', label: '页高(cm)', type: 'number', value: value.pageHeightCm, step: 0.1 },
+        { key: 'marginCm.top', label: '上边距(cm)', type: 'number', value: value.marginCm?.top, step: 0.1 },
+        { key: 'marginCm.bottom', label: '下边距(cm)', type: 'number', value: value.marginCm?.bottom, step: 0.1 },
+        { key: 'marginCm.left', label: '左边距(cm)', type: 'number', value: value.marginCm?.left, step: 0.1 },
+        { key: 'marginCm.right', label: '右边距(cm)', type: 'number', value: value.marginCm?.right, step: 0.1 },
+        { key: 'pageNumbers', label: '显示页码', type: 'checkbox', value: value.pageNumbers !== false },
+        { key: 'pageNumberFormat', label: '页码格式', type: 'text', value: value.pageNumberFormat, hint: '可用 {page} 与 {pages}' },
+        { key: 'tocEnabled', label: '生成目录', type: 'checkbox', value: value.tocEnabled !== false },
+        { key: 'tocDepth', label: '目录深度', type: 'number', value: value.tocDepth, step: 1 },
+        { key: 'footerDistanceCm', label: '页脚距(cm)', type: 'number', value: value.footerDistanceCm, step: 0.1 },
+        { key: 'headerDistanceCm', label: '页眉距(cm)', type: 'number', value: value.headerDistanceCm, step: 0.1 },
+    ],
+};
+
+function renderStyleTab() {
+    const body = document.getElementById('style-panel-body');
+    const caps = state.styles?.capability || {};
+    const tab = state.styleTab;
+    body.innerHTML = '';
+
+    if (tab === 'tables' || tab === 'document') {
+        // 单对象层：直接渲染字段，不需要角色分组
+        const value = state.styleDraft[tab];
+        const card = el('div', 'style-card');
+        card.dataset.role = tab;
+        card.appendChild(el('div', 'style-card-head', tab === 'tables' ? '表格样式' : '文档与页面'));
+        card.appendChild(renderFields(tab, tab, [], value, caps));
+        body.appendChild(card);
+        return;
+    }
+
+    const layer = state.styleDraft[tab];
+    const roleLabels = tab === 'fonts' ? caps.fontRoles : caps.paragraphRoles;
+    for (const [role, value] of Object.entries(layer)) {
+        const card = el('div', 'style-card');
+        card.dataset.role = role;
+        const head = el('div', 'style-card-head');
+        head.appendChild(el('span', null, (roleLabels && roleLabels[role]) || role));
+        head.appendChild(el('span', 'style-role-key', role));
+        if (isOverridden(tab, [role])) head.appendChild(el('span', 'style-badge', '已改'));
+        card.appendChild(head);
+        card.appendChild(renderFields(tab, role, [role], value, caps));
+        body.appendChild(card);
+    }
+}
+
+function renderFields(layer, role, basePath, value, caps) {
+    const wrap = el('div', 'style-fields');
+    const fields = STYLE_FIELDS[layer](role, value, caps);
+
+    for (const field of fields) {
+        const row = el('label', 'style-field');
+        row.appendChild(el('span', 'style-field-label', field.label));
+
+        const path = [...basePath, ...field.key.split('.')];
+        const current = field.key.split('.').reduce((acc, k) => (acc == null ? undefined : acc[k]), value);
+
+        let input;
+        if (field.type === 'font') {
+            input = buildFontPicker(field, current, (family) => {
+                setDraftValue(layer, path, family);
+                refreshCards();
+            });
+        } else if (field.type === 'select') {
+            input = document.createElement('select');
+            for (const opt of field.options || []) {
+                const o = document.createElement('option');
+                o.value = opt.value;
+                o.textContent = opt.label;
+                if (String(opt.value) === String(current)) o.selected = true;
+                input.appendChild(o);
+            }
+            input.addEventListener('change', () => {
+                setDraftValue(layer, path, input.value);
+                refreshCards();
+            });
+        } else if (field.type === 'checkbox') {
+            input = document.createElement('input');
+            input.type = 'checkbox';
+            input.checked = current === true;
+            input.addEventListener('change', () => {
+                setDraftValue(layer, path, input.checked);
+                refreshCards();
+            });
+        } else if (field.type === 'color') {
+            input = document.createElement('input');
+            input.type = 'text';
+            input.placeholder = '如 DDEBF7（留空=无底色）';
+            input.value = current || '';
+            input.addEventListener('change', () => {
+                setDraftValue(layer, path, input.value.replace(/^#/, ''));
+                refreshCards();
+            });
+        } else if (field.type === 'number') {
+            input = document.createElement('input');
+            input.type = 'number';
+            if (field.step) input.step = String(field.step);
+            input.value = current ?? '';
+            input.addEventListener('change', () => {
+                const raw = input.value.trim();
+                setDraftValue(layer, path, raw === '' ? null : Number(raw));
+                refreshCards();
+            });
+        } else {
+            input = document.createElement('input');
+            input.type = 'text';
+            input.value = current ?? '';
+            input.addEventListener('change', () => {
+                setDraftValue(layer, path, input.value);
+                refreshCards();
+            });
+        }
+
+        // 锁定「正文基准字号」时提示：改这个影响所有以它换算的角色
+        if (field.hint) row.title = field.hint;
+        row.appendChild(input);
+        wrap.appendChild(row);
+    }
+    return wrap;
+}
+
+/**
+ * 字体选择器：可搜索的下拉框 + 允许手动输入。
+ *
+ * 为什么不能只用 <select>
+ * ----------------------
+ * 本机有 100+ 个字体族，纯下拉要滚很久；而且用户可能想填一个**当前没装**的
+ * 字体名（给别人的机器准备文档）。所以做成"输入框 + 过滤列表"：
+ * - 聚焦时展开全部候选（中文字体排前面）；
+ * - 输入即过滤，匹配中文名或英文名都行；
+ * - 也可以用上下键选择、回车确认；
+ * - 列表里标出未安装的常用字体，提醒它是缺的。
+ *
+ * 写回的是 `family`（精确族名），不是 `label` —— OOXML 只认族名。
+ */
+function buildFontPicker(field, current, onChange) {
+    const wrap = el('div', 'font-picker');
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'font-input';
+    input.value = current || '';
+    input.autocomplete = 'off';
+    wrap.appendChild(input);
+
+    const list = el('div', 'font-list');
+    list.style.display = 'none';
+    wrap.appendChild(list);
+
+    const allFonts = (state.fontCatalog?.fonts || []).filter((f) =>
+        field.cjkOnly ? f.cjk || f.installed : f.installed || f.cjk,
+    );
+    // 中文字体优先，其次按名字排序
+    const ordered = [...allFonts].sort((a, b) => {
+        if (a.cjk !== b.cjk) return a.cjk ? -1 : 1;
+        if (a.installed !== b.installed) return a.installed ? -1 : 1;
+        return a.family.localeCompare(b.family);
+    });
+
+    let activeIndex = -1;
+    let visible = [];
+
+    function paint(filter) {
+        const needle = String(filter || '').trim().toLowerCase();
+        visible = ordered.filter((f) => {
+            if (needle === '') return true;
+            return (
+                f.family.toLowerCase().includes(needle) ||
+                (f.label || '').toLowerCase().includes(needle)
+            );
+        }).slice(0, 60);
+
+        list.innerHTML = '';
+        if (visible.length === 0) {
+            list.appendChild(el('div', 'font-empty', '没有匹配的字体。可以直接输入字体名。'));
+            return;
+        }
+        visible.forEach((font, index) => {
+            const row = el('div', 'font-row' + (index === activeIndex ? ' active' : ''));
+            const name = el('span', 'font-name', font.label || font.family);
+            row.appendChild(name);
+            if (!font.installed) {
+                row.appendChild(el('span', 'font-missing', '未安装'));
+            }
+            row.addEventListener('mousedown', (e) => {
+                e.preventDefault();  // 防止 input 先失焦
+                input.value = font.family;
+                onChange(font.family);
+                close();
+            });
+            list.appendChild(row);
+        });
+    }
+
+    function open() {
+        activeIndex = -1;
+        paint(input.value);
+        list.style.display = 'block';
+        wrap.classList.add('open');
+    }
+
+    function close() {
+        list.style.display = 'none';
+        wrap.classList.remove('open');
+        activeIndex = -1;
+    }
+
+    input.addEventListener('focus', open);
+    input.addEventListener('input', () => {
+        paint(input.value);
+        list.style.display = 'block';
+        // 输入过程中也算一次改动（允许用户填自定义字体名）
+        onChange(input.value.trim());
+    });
+    input.addEventListener('blur', () => {
+        // 延迟关闭，让 mousedown 先处理
+        setTimeout(close, 120);
+    });
+    input.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (list.style.display === 'none') open();
+            const step = e.key === 'ArrowDown' ? 1 : -1;
+            activeIndex = Math.max(0, Math.min(visible.length - 1, activeIndex + step));
+            paint(input.value);
+            const node = list.querySelector('.font-row.active');
+            if (node) node.scrollIntoView({ block: 'nearest' });
+        } else if (e.key === 'Enter') {
+            e.preventDefault();
+            if (activeIndex >= 0 && visible[activeIndex]) {
+                input.value = visible[activeIndex].family;
+                onChange(visible[activeIndex].family);
+            }
+            close();
+        } else if (e.key === 'Escape') {
+            close();
+        }
+    });
+
+    return wrap;
+}
+
+/** 改动后只刷新角标，不重建 DOM（否则输入框会失焦）。 */
+function refreshCards() {
+    for (const card of document.querySelectorAll('.style-card')) {
+        const role = card.dataset.role;
+        if (!role) continue;
+        const over = isOverridden(state.styleTab, [role]);
+        const existing = card.querySelector('.style-badge');
+        if (over && !existing) {
+            card.querySelector('.style-card-head').appendChild(el('span', 'style-badge', '已改'));
+        } else if (!over && existing) {
+            existing.remove();
+        }
+    }
+}
+
+/** 收集草稿与默认值的差异，生成最小补丁。 */
+function buildStylePatch() {
+    const patch = {};
+    const layers = ['fonts', 'paragraphs', 'tables', 'textStyles', 'document'];
+    for (const layer of layers) {
+        const diff = diffObject(state.styleDefaults?.[layer] || {}, state.styleDraft?.[layer] || {});
+        if (diff && Object.keys(diff).length > 0) patch[layer] = diff;
+    }
+    return patch;
+}
+
+/** 递归求出 changed 相对 base 的差异（只保留改动项）。 */
+function diffObject(base, changed) {
+    if (typeof changed !== 'object' || changed === null) return changed === base ? undefined : changed;
+    if (Array.isArray(changed)) return JSON.stringify(changed) === JSON.stringify(base) ? undefined : changed;
+
+    const out = {};
+    for (const [key, value] of Object.entries(changed)) {
+        const before = base == null ? undefined : base[key];
+        if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+            const sub = diffObject(before || {}, value);
+            if (sub && Object.keys(sub).length > 0) out[key] = sub;
+        } else if (JSON.stringify(value) !== JSON.stringify(before)) {
+            out[key] = value;
+        }
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+}
+
+async function saveStyles() {
+    const patch = buildStylePatch();
+    if (!patch || Object.keys(patch).length === 0) {
+        toast('没有改动');
+        return;
+    }
+    const onlyThisProject = document.getElementById('style-scope-spec').checked;
+    const res = await post('/api/styles/set', { patch, scope: onlyThisProject ? 'spec' : 'preferences' });
+    if (!res || !res.ok) {
+        toast('保存失败：' + (res?.error || '未知错误'));
+        return;
+    }
+    state.styleDirty = false;
+    updateStyleSaveButton();
+    toast('已保存。重新构建后生效。');
+    // 重新拉一遍，让「已改」角标基于新的默认对比
+    await loadStyles();
+    await loadCheck();
 }
 
 function paintChips() {
@@ -393,7 +1115,9 @@ function renderAnnotations() {
         const card = el('div', 'annotation-item');
         const labels = (d.verdicts || []).map(verdictLabel);
         const meta = el('div', 'meta');
-        meta.innerHTML = `<b>第 ${d.line} 行</b>` + (labels.length ? ' · ' + esc(labels.join(' · ')) : '');
+        // 用段落序号而非源码行号，与右栏「已选段落」保持一致
+        meta.innerHTML = `<b title="源码第 ${d.line} 行">第 ${blockSeq(d.line) || '?'} 段</b>` +
+            (labels.length ? ' · ' + esc(labels.join(' · ')) : '');
         card.appendChild(meta);
         if (d.note) card.appendChild(el('div', 'body', d.note));
 
@@ -582,9 +1306,19 @@ function updateNavLabel() {
     else { badge.className = 'badge ok'; badge.textContent = '全部通过'; }
 
     document.getElementById('nav-counter').textContent = `${state.blocks.length} 段`;
-    document.getElementById('nav-name').textContent = state.selected
-        ? `第 ${state.selected.line} 行`
-        : '未选中';
+    if (state.selected) {
+        const seq = blockSeq(state.selected.line);
+        document.getElementById('nav-name').textContent =
+            `第 ${seq} / ${state.blocks.length} 段`;
+    } else {
+        document.getElementById('nav-name').textContent = '未选中';
+    }
+}
+
+/** 段落在块序列里的序号（1-based）。找不到返回 0。 */
+function blockSeq(line) {
+    const index = state.blocks.findIndex((b) => b.line === line);
+    return index < 0 ? 0 : index + 1;
 }
 
 function jumpNextIssue() {
@@ -757,6 +1491,30 @@ document.getElementById('btn-refresh-pages').addEventListener('click', async () 
     await loadPages();
     toast(state.pages.length > 0 ? `已载入 ${state.pages.length} 页` : '还没有渲染页');
 });
+document.getElementById('btn-rebuild').addEventListener('click', rebuildAndRender);
+
+// 样式面板
+for (const tabNode of document.querySelectorAll('.style-tab')) {
+    tabNode.addEventListener('click', () => setStyleTab(tabNode.dataset.tab));
+}
+document.getElementById('style-panel-close').addEventListener('click', closeStylePanel);
+document.getElementById('style-save').addEventListener('click', saveStyles);
+document.getElementById('style-scope-spec').addEventListener('change', (event) => {
+    document.getElementById('style-scope-hint').textContent = event.target.checked
+        ? '只写入本项目规格，其他项目不受影响'
+        : '改动会保存到偏好库，重新构建后生效';
+});
+document.getElementById('style-panel').addEventListener('click', (event) => {
+    if (event.target.id === 'style-panel') closeStylePanel();
+});
+
+// 段落级样式面板
+document.getElementById('para-style-close').addEventListener('click', closeParaStylePanel);
+document.getElementById('para-style-save').addEventListener('click', saveParaStyle);
+document.getElementById('para-style-clear').addEventListener('click', clearParaStyle);
+document.getElementById('para-style-panel').addEventListener('click', (event) => {
+    if (event.target.id === 'para-style-panel') closeParaStylePanel();
+});
 document.getElementById('page-viewer-close').addEventListener('click', closePageViewer);
 document.getElementById('page-viewer').addEventListener('click', (event) => {
     // 点空白处也关闭，但点图片不关
@@ -780,9 +1538,11 @@ document.addEventListener('keydown', (e) => {
 
     await loadDecisions();
     state.originalDecisions = [...state.decisions];
+    await loadStyles();
     await loadCheck();
     // 排版预览与正文检查并行拉，缺渲染页时不影响主流程
     await loadPages();
+    await loadToc();
 
     // 自动选中第一个有 P0 的段落，让用户一进来就知道从哪开始
     const firstP0 = state.issues.find((i) => i.severity === 'P0' && i.line != null);

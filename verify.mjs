@@ -491,6 +491,70 @@ if (python !== undefined) {
 		check('WARN', '字体别名表', String(error?.message ?? error).slice(0, 160));
 	}
 
+	// 段落级样式指令必须在两侧一致处理：构建侧跳过并应用，审阅侧跳过并识别。
+	// 任何一边不认识，都会出现"指令变成一段文字"或"改了没生效"。
+	try {
+		const directiveProbe = [
+			'import json,sys,tempfile,os',
+			'sys.path.insert(0, sys.argv[1])',
+			'import draft_model',
+			'from build_docx import STYLE_DIRECTIVE, parse_markdown',
+			'sample = "\\n".join([',
+			'    "# 标题",',
+			'    "",',
+			'    "## 第一节",',
+			'    "",',
+			"    '<!-- style: {\"alignment\": \"center\", \"fontSizePt\": 14} -->',",
+			'    "这一段应该居中。",',
+			'    "",',
+			'    "这一段是普通正文。",',
+			']).replace(chr(39), chr(34))',
+			'fd, path = tempfile.mkstemp(suffix=".md")',
+			'os.close(fd)',
+			'open(path, "w", encoding="utf-8").write(sample)',
+			'blocks = draft_model.blocks_from_markdown(path)',
+			'os.unlink(path)',
+			'paras = [b for b in blocks if b["kind"] == "paragraph"]',
+			'parsed, _notes = parse_markdown(sample)',
+			'print(json.dumps({',
+			'    "readerBlocks": len(blocks),',
+			'    "readerHasDirectiveAsText": any("style:" in b["text"] for b in blocks),',
+			'    "overrideAttached": bool(paras and paras[0].get("styleOverride")),',
+			'    "overrideValue": (paras[0].get("styleOverride") if paras else None),',
+			'    "secondClean": bool(len(paras) > 1 and not paras[1].get("styleOverride")),',
+			'    "builderBlocks": len(parsed),',
+			'    "builderOverride": (parsed[2][1].get("override") if len(parsed) > 2 and isinstance(parsed[2][1], dict) else None),',
+			'}, ensure_ascii=True))',
+		].join('\n');
+		const { stdout } = await run(python, ['-c', directiveProbe, pyDir], {
+			timeout: 30000,
+			env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+		});
+		const info = JSON.parse(stdout.trim());
+		check(
+			info.readerHasDirectiveAsText === false ? 'PASS' : 'FAIL',
+			'样式指令不进正文',
+			info.readerHasDirectiveAsText ? '指令被当成普通段落了' : '已跳过',
+		);
+		check(
+			info.overrideAttached === true ? 'PASS' : 'FAIL',
+			'审阅侧识别段落样式',
+			info.overrideAttached ? JSON.stringify(info.overrideValue) : '未挂上 override',
+		);
+		check(
+			info.secondClean === true ? 'PASS' : 'FAIL',
+			'样式指令不串段',
+			info.secondClean ? '下一段未受影响' : '下一段被误加了覆盖',
+		);
+		check(
+			info.builderOverride !== null && info.builderOverride !== undefined ? 'PASS' : 'FAIL',
+			'构建侧识别段落样式',
+			info.builderOverride ? JSON.stringify(info.builderOverride) : '构建侧未识别',
+		);
+	} catch (error) {
+		check('WARN', '段落样式指令一致性', String(error?.message ?? error).slice(0, 160));
+	}
+
 	// 视觉判据里的"分式 vs 真重叠"判别必须两头都对。
 	// 这个判据曾经两个方向都错过：按 block 比 → 公式必然误报；只看纵向嵌套
 	// → 真重叠也被放过。用它锁住两个方向，免得以后调阈值时又退回去。

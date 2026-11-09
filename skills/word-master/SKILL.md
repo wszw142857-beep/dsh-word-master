@@ -311,6 +311,29 @@ LibreOffice 缺失时 `word_render` 会跳过并说明 —— 此时只能说"�
 - 表格样式：`threeLine`（学术三线表）/ `grid`（全框线）/ `plain`（无线）
 - 用 `word_style action=schema` 看全部可配项与内置默认
 
+### 只改某一段（段落级覆盖）
+
+角色样式影响**所有同类段落**。要让某一段单独不一样，在它**上一行**插一条指令：
+
+```markdown
+<!-- style: {"alignment": "center", "fontSizePt": 14, "spaceBeforePt": 12} -->
+这一段单独居中、14 磅、段前 12 磅；其它正文段落不受影响。
+```
+
+可用的键：`fontSizePt`（绝对字号）、`sizeDelta`（相对偏移）、`alignment`、
+`lineSpacing` / `lineSpacingRule`、`firstLineIndentChars`、`leftIndentPt` /
+`rightIndentPt` / `hangingIndentPt`、`spaceBeforePt` / `spaceAfterPt`、
+`bold`、`keepWithNext`、`pageBreakBefore`。
+
+三条约束：
+
+1. 只作用于**紧邻的下一个块**，不会串到别的段落；
+2. 指令行 `draft_model` 与 `build_docx` 都认，解析时会跳过 —— 它不会变成正文；
+3. 它是 HTML 注释，导出 HTML 时不可见；样式信息与文本存在一起，`draft.md`
+   拿到别处也不会丢格式。
+
+审阅界面里选中段落后点「只改这一段」即可可视化设置，不必手写 JSON。
+
 ### 字体缺失怎么办
 
 Word 只**引用**字体名，字形在打开它的机器上。缺字体时渲染器静默回退，表现就是

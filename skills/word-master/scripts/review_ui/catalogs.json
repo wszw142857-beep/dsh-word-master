@@ -1,5 +1,6 @@
 {
-  "_comment": "Word Master 审阅界面的结构化选项清单。前端渲染成 chips，AI 通过 recommendations.json 标出推荐项。与 ppt-master 的 catalogs.json 同构：这里列全所有可选项，AI 只负责标 ★。",
+  "_comment": "Word Master 审阅界面的结构化选项清单。前端渲染成 chips，AI 通过 recommendations 标出推荐项。",
+  "_design": "通用优先：这里的选项必须对任何文档类型都成立（报告/公文/说明书/合同/论文）。学科专属操作（如'移到方法章'）不放进来 —— 那不是通用能力，而是某个写作场景的快捷方式。需要时由用户用自由文本框说明，或通过 profiles 追加。",
   "verdicts": [
     {
       "id": "keep",
@@ -10,31 +11,37 @@
     {
       "id": "rewrite",
       "label_zh": "重写",
-      "desc_zh": "按我的要求重新写这一段",
+      "desc_zh": "意思对但表达不好，换成另一种写法",
       "ai_hint": "整段重写，保留原意但换表达"
     },
     {
       "id": "shorten",
-      "label_zh": "压缩",
+      "label_zh": "缩短",
       "desc_zh": "太长了，删掉冗余、保留结论",
       "ai_hint": "把这一段压到一半以内，只留必要信息"
     },
     {
       "id": "expand",
       "label_zh": "展开",
-      "desc_zh": "太薄了，补细节或论证",
-      "ai_hint": "补充支撑细节或论证，写足但不要注水"
+      "desc_zh": "太简略，需要补充说明",
+      "ai_hint": "补充必要的说明或细节，写足但不要注水"
+    },
+    {
+      "id": "clarify",
+      "label_zh": "说得更清楚",
+      "desc_zh": "意思不明确，读者可能看不懂",
+      "ai_hint": "把模糊或绕的表达改成直白的说法，术语首次出现给解释"
     },
     {
       "id": "split",
-      "label_zh": "拆分",
-      "desc_zh": "一个段落塞了多个论题，拆开",
-      "ai_hint": "按论题拆成多段，每段一个完整论题"
+      "label_zh": "拆成两段",
+      "desc_zh": "一段里塞了多个意思",
+      "ai_hint": "按意思拆成多段，每段讲一件事"
     },
     {
       "id": "merge",
       "label_zh": "并入上段",
-      "desc_zh": "这段和上一段是同一件事",
+      "desc_zh": "这段和上一段说的是同一件事",
       "ai_hint": "把这一段并入上一段，去掉重复衔接"
     },
     {
@@ -50,48 +57,60 @@
       "ai_hint": "删除这一段，并检查前后衔接是否通顺"
     },
     {
-      "id": "fix_language",
-      "label_zh": "改语言",
-      "desc_zh": "术语/表述/标点有问题",
-      "ai_hint": "按写作规范修改表述，术语白话化，标点半角"
+      "id": "fix_wording",
+      "label_zh": "改措辞",
+      "desc_zh": "用词、标点、格式需要调整",
+      "ai_hint": "修正用词与标点，保持原意不变"
     },
     {
       "id": "fix_logic",
-      "label_zh": "改逻辑",
-      "desc_zh": "缺依据、结论跳步、前后不一致",
-      "ai_hint": "补齐推理链或修正前后不一致的地方"
+      "label_zh": "前后对不上",
+      "desc_zh": "与别处矛盾、结论缺前提、顺序乱了",
+      "ai_hint": "修正与上下文矛盾之处，补齐缺失的前提"
     },
     {
-      "id": "add_evidence",
-      "label_zh": "补证据",
-      "desc_zh": "这里需要一个数字/引用/依据",
-      "ai_hint": "补充可核实的数据、文献或推导依据"
+      "id": "add_detail",
+      "label_zh": "补具体信息",
+      "desc_zh": "这里缺一个具体的数字、名称或依据",
+      "ai_hint": "补充可核实的具体信息（数据、名称、出处）"
     },
     {
-      "id": "move_to_method",
-      "label_zh": "移到方法章",
-      "desc_zh": "这段属于方法，不该放在这里",
-      "ai_hint": "把这段移到方法章节"
+      "id": "formalize",
+      "label_zh": "改正式口吻",
+      "desc_zh": "太口语，不适合正式文档",
+      "ai_hint": "改成书面语，去掉口语化表达与情绪化用词"
+    },
+    {
+      "id": "simplify",
+      "label_zh": "改通俗",
+      "desc_zh": "太绕或太专业，目标读者看不懂",
+      "ai_hint": "降低表达难度，长句拆短，专业词给白话解释"
     }
   ],
   "global_intents": [
     {
       "id": "tighten",
-      "label_zh": "整体再压",
+      "label_zh": "整体缩短",
       "desc_zh": "全篇篇幅偏长",
       "ai_hint": "全篇压缩约 20%，优先删重复与铺陈"
     },
     {
-      "id": "deepen",
-      "label_zh": "整体加强论证",
-      "desc_zh": "论证偏薄，需要更扎实",
-      "ai_hint": "加强论证密度，每节补足支撑与判断"
+      "id": "expand_all",
+      "label_zh": "整体展开",
+      "desc_zh": "全篇偏薄，需要补充",
+      "ai_hint": "各节补充必要的说明与细节，写足但不注水"
     },
     {
       "id": "plain_language",
-      "label_zh": "术语白话化",
-      "desc_zh": "术语太密，读者看不懂",
-      "ai_hint": "术语首次出现给白话解释，其余直接用"
+      "label_zh": "降低难度",
+      "desc_zh": "用词太专业或太绕",
+      "ai_hint": "术语首次出现给白话解释，长句拆短"
+    },
+    {
+      "id": "formal_tone",
+      "label_zh": "统一正式口吻",
+      "desc_zh": "语气不统一或过于随意",
+      "ai_hint": "统一为书面语，去掉口语与情绪化表达"
     },
     {
       "id": "unify_tone",
@@ -100,33 +119,86 @@
       "ai_hint": "统一全篇语气与句式节奏"
     },
     {
-      "id": "strengthen_opener",
-      "label_zh": "加强章节衔接",
-      "desc_zh": "节与节之间跳跃",
-      "ai_hint": "让各节首句层层递进，构成主线"
-    },
-    {
-      "id": "add_quantification",
-      "label_zh": "补充量化",
-      "desc_zh": "结论多为定性描述",
-      "ai_hint": "给关键结论补量化支撑，每个数字后说明含义"
-    },
-    {
       "id": "fix_structure",
       "label_zh": "调整结构",
       "desc_zh": "章节顺序或层级需要重排",
-      "ai_hint": "按逻辑重排章节，保持层级不跳级"
+      "ai_hint": "按逻辑重排章节，保持标题层级不跳级"
     },
     {
-      "id": "conclusion_callback",
-      "label_zh": "结论回扣主线",
-      "desc_zh": "结论没收住",
-      "ai_hint": "结论末尾加一句总括，回扣全文主线"
+      "id": "add_details",
+      "label_zh": "补充具体信息",
+      "desc_zh": "结论多为空泛描述",
+      "ai_hint": "给关键结论补具体数据或事实，每个数字后说明含义"
+    },
+    {
+      "id": "consistency",
+      "label_zh": "检查前后一致性",
+      "desc_zh": "术语、数字、称呼可能不统一",
+      "ai_hint": "统一术语与称呼，核对全文数字是否自相矛盾"
     }
   ],
   "severities": [
     { "id": "blocking", "label_zh": "必须改", "desc_zh": "不改不能交付" },
     { "id": "should", "label_zh": "应该改", "desc_zh": "影响质量但不阻断" },
     { "id": "optional", "label_zh": "可以试试", "desc_zh": "锦上添花" }
-  ]
+  ],
+  "profiles": {
+    "_comment": "学科/文类专属的额外选项。默认不加载；用户或预设显式启用时才出现在界面里。这样通用清单保持干净，专业场景又能拿到顺手的快捷项。",
+    "academic": {
+      "label_zh": "学术论文",
+      "verdicts": [
+        {
+          "id": "move_to_method",
+          "label_zh": "移到方法章",
+          "desc_zh": "这段属于方法，不该放在这里",
+          "ai_hint": "把这段移到方法章节"
+        },
+        {
+          "id": "add_citation",
+          "label_zh": "补文献引用",
+          "desc_zh": "这个论断需要出处",
+          "ai_hint": "为该论断补充可信的文献引用"
+        },
+        {
+          "id": "strengthen_opener",
+          "label_zh": "改章节总起句",
+          "desc_zh": "节首句需要总起全节",
+          "ai_hint": "改写首句，说明这一节为何存在，不复述方法"
+        }
+      ],
+      "global_intents": [
+        {
+          "id": "deepen",
+          "label_zh": "加强论证",
+          "desc_zh": "论证偏薄，需要更扎实",
+          "ai_hint": "加强论证密度，每节补足支撑与判断"
+        },
+        {
+          "id": "conclusion_callback",
+          "label_zh": "结论回扣主线",
+          "desc_zh": "结论没收住",
+          "ai_hint": "结论末尾加一句总括，回扣全文主线"
+        }
+      ]
+    },
+    "official": {
+      "label_zh": "公文/正式文书",
+      "verdicts": [
+        {
+          "id": "standard_terms",
+          "label_zh": "改用规范表述",
+          "desc_zh": "不符合公文惯用语",
+          "ai_hint": "改用公文规范表述，保持原意"
+        }
+      ],
+      "global_intents": [
+        {
+          "id": "check_format",
+          "label_zh": "核对公文格式",
+          "desc_zh": "标题、落款、编号可能不规范",
+          "ai_hint": "按公文格式规范核对标题层级、称谓与落款"
+        }
+      ]
+    }
+  }
 }

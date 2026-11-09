@@ -16,10 +16,22 @@
                 <div class="preview-head">
                     <span class="section-label">排版预览</span>
                     <span id="page-counter" class="preview-counter">—</span>
+                    <button id="btn-rebuild" class="preview-btn preview-btn-accent" type="button" title="按最新稿子重新构建并渲染">重建</button>
                     <button id="btn-refresh-pages" class="preview-btn" type="button" title="重新读取渲染页">刷新</button>
+                </div>
+                <div id="page-stale-banner" class="preview-stale" style="display:none;">
+                    <span id="page-stale-text">预览是旧版</span>
                 </div>
                 <div id="page-strip" class="page-strip">
                     <div id="page-placeholder" class="preview-empty">载入中…</div>
+                </div>
+                <div id="toc-box" class="toc-box">
+                    <div class="toc-head">
+                        <span class="section-label">目录条目</span>
+                        <span id="toc-count" class="preview-counter">—</span>
+                    </div>
+                    <div id="toc-entries" class="toc-entries"></div>
+                    <div id="toc-note" class="toc-note"></div>
                 </div>
             </div>
         </div>
@@ -62,6 +74,17 @@
             <div id="selection-info">
                 <div class="section-label">已选段落</div>
                 <div id="selected-element" class="empty">点击正文中的段落开始</div>
+                <div id="element-style" class="element-style" style="display:none;">
+                    <div class="style-line">
+                        <span class="style-tag" id="style-role">—</span>
+                        <span id="style-override-badge" class="style-override-badge" style="display:none;">本段已覆盖</span>
+                    </div>
+                    <div id="style-summary" class="style-summary"></div>
+                    <div class="style-actions">
+                        <button id="btn-edit-style" class="style-edit-btn" type="button" title="修改同类段落的默认样式">改这一类</button>
+                        <button id="btn-para-style" class="style-edit-btn style-edit-btn-primary" type="button" title="只改这一段，不影响其它段落">只改这一段</button>
+                    </div>
+                </div>
                 <div id="element-props" style="display:none;"></div>
             </div>
 
@@ -91,6 +114,51 @@
             <div id="modal-buttons">
                 <button id="modal-confirm">提交</button>
                 <button id="modal-cancel">取消</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 样式面板：查看与调整字体、段落格式、表格样式、文字样式 -->
+    <div id="style-panel" style="display:none;">
+        <div id="style-panel-box">
+            <div id="style-panel-head">
+                <span id="style-panel-title">样式设置</span>
+                <div id="style-tabs">
+                    <button class="style-tab active" data-tab="fonts" type="button">字体</button>
+                    <button class="style-tab" data-tab="paragraphs" type="button">段落</button>
+                    <button class="style-tab" data-tab="tables" type="button">表格</button>
+                    <button class="style-tab" data-tab="document" type="button">文档</button>
+                </div>
+                <button id="style-panel-close" type="button">关闭</button>
+            </div>
+            <div id="style-panel-body">
+                <div class="style-loading">载入中…</div>
+            </div>
+            <div id="style-panel-foot">
+                <span id="style-scope-hint" class="style-scope-hint">改动会保存到偏好库，重新构建后生效</span>
+                <label class="style-scope">
+                    <input type="checkbox" id="style-scope-spec"> 只用于本项目
+                </label>
+                <button id="style-save" class="style-save" type="button" disabled>保存</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 段落级样式：只影响选中的这一段 -->
+    <div id="para-style-panel" style="display:none;">
+        <div id="para-style-box">
+            <div id="para-style-head">
+                <span id="para-style-title">只改这一段</span>
+                <button id="para-style-close" type="button">关闭</button>
+            </div>
+            <div id="para-style-quote" class="para-style-quote"></div>
+            <div id="para-style-body"></div>
+            <div id="para-style-foot">
+                <span id="para-style-hint" class="style-scope-hint">
+                    只影响这一段。改动写进 draft.md 的样式指令，重新构建后生效。
+                </span>
+                <button id="para-style-clear" class="style-clear" type="button">恢复默认</button>
+                <button id="para-style-save" class="style-save" type="button">保存</button>
             </div>
         </div>
     </div>

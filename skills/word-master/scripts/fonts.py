@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -102,8 +103,151 @@ LICENSE_COMMERCIAL = {
 
 FONT_SUFFIXES = (".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2")
 
+# 注册表里的**样式变体**后缀。这些不是字体族名，而是要合并回族的：
+# 注册表按"族 + 变体"逐条登记（`Arial Bold`、`Arial Bold Italic`…），
+# 而 OOXML 里要写的是族名 `Arial`。所以做字体选择列表时必须剥掉这些后缀
+# 并去重，否则下拉框里会塞满 189 个变体名（实测 325 条里 189 条是变体）。
+# 明确属于 CJK 的族名（精确集合 + 前缀）。不能用 "noto s" 这种宽前缀 ——
+# 会把 `Noto Sans Arabic` / `Noto Sans Hebrew` 也当成中文字体。
+_CJK_FAMILY_EXACT = {
+    "SimSun", "NSimSun", "SimHei", "KaiTi", "FangSong", "FangSong_GB2312",
+    "KaiTi_GB2312", "Microsoft YaHei", "Microsoft YaHei UI", "DengXian",
+    "DengXian Light", "Microsoft JhengHei", "Microsoft JhengHei UI",
+    "STSong", "STKaiti", "STZhongsong", "STFangsong", "STHeiti", "STXihei",
+    "Source Han Serif SC", "Source Han Sans SC", "Source Han Serif CN",
+    "Source Han Sans CN", "Source Han Serif TC", "Source Han Sans TC",
+    "Noto Serif CJK SC", "Noto Sans CJK SC", "Noto Serif CJK TC", "Noto Sans CJK TC",
+    "Noto Serif CJK JP", "Noto Sans CJK JP", "Songti SC", "Heiti SC", "PingFang SC",
+    "Hiragino Sans GB", "Sarasa Mono SC", "Sarasa Gothic SC", "LXGW WenKai",
+    "HarmonyOS Sans SC", "Alibaba PuHuiTi", "FZShuSong", "FZXiaoBiaoSong",
+}
 
-# ── 枚举 ──────────────────────────────────────────────────────────────────
+_CJK_FAMILY_PREFIX = (
+    "方正", "华文", "思源", "文泉驿",
+    "FZ", "ST", "Source Han", "Noto Serif CJK", "Noto Sans CJK",
+)
+
+# 注册表里的**样式变体**后缀。这些不是字体族名，而要合并回族：
+# 注册表按"族 + 变体"逐条登记（`Arial Bold`、`Arial Bold Italic`…），
+# 而 OOXML 里要写的是族名 `Arial`。所以做字体选择列表时必须剥掉这些后缀
+# 并去重，否则下拉框里会塞满 189 个变体名（实测 325 条里 189 条是变体）。
+_VARIANT_SUFFIX = re.compile(
+    r"\s+(?:"
+    r"Bold|Italic|Bold Italic|Italic Bold|"
+    r"Light|Light Italic|SemiLight|"
+    r"Medium|Medium Italic|SemiBold|Semi Bold|DemiBold|Demi Bold|"
+    r"Black|Heavy|Thin|ExtraLight|Extra Light|UltraLight|"
+    r"Regular|Normal|Book|Roman|"
+    r"Condensed|Narrow|Expanded|Wide|"
+    r"Oblique|BoldOblique"
+    r")$",
+    re.IGNORECASE,
+)
+
+# 常见中文字体的中文名映射（供下拉框显示双语标签）。
+_CJK_DISPLAY = {
+    "SimSun": "宋体",
+    "NSimSun": "新宋体",
+    "SimHei": "黑体",
+    "KaiTi": "楷体",
+    "FangSong": "仿宋",
+    "Microsoft YaHei": "微软雅黑",
+    "Microsoft YaHei UI": "微软雅黑 UI",
+    "DengXian": "等线",
+    "DengXian Light": "等线 Light",
+    "Microsoft JhengHei": "微软正黑体",
+    "STSong": "华文宋体",
+    "STKaiti": "华文楷体",
+    "STZhongsong": "华文中宋",
+    "STFangsong": "华文仿宋",
+    "STHeiti": "华文黑体",
+    "Source Han Serif SC": "思源宋体",
+    "Source Han Sans SC": "思源黑体",
+    "Noto Serif CJK SC": "Noto 宋体",
+    "Noto Sans CJK SC": "Noto 黑体",
+}
+
+
+def family_candidates(*, include_variants: bool = False) -> dict:
+    """生成字体选择器的候选清单。
+
+    为什么要单独做一层
+    ------------------
+    `list_fonts()` 返回的是**注册表登记名**，里面混着大量样式变体
+    （`Arial Bold`、`Cambria Bold Italic`…）。直接拿去当下拉选项，用户会看到
+    几百个几乎同名的条目，而且选中 `Arial Bold` 写进 docx 后没有任何加粗效果
+    —— 因为 OOXML 认的是族名 + `w:b` 属性。
+
+    这里做三件事：
+    1. 剥掉样式变体后缀；
+    2. 去重并排序；
+    3. 给中文字体补上中文显示名（`SimSun → 宋体`），让人能按中文找。
+
+    返回结构按用途分组，前端据此渲染带分组的下拉框。
+    """
+    info = list_fonts(resolve_files=False)
+    raw = info["registeredFamilies"]
+
+    families: set[str] = set()
+    for name in raw:
+        if include_variants:
+            families.add(name)
+            continue
+        cleaned = name.strip()
+        # 反复剥离，处理 "Arial Bold Italic" 这类多段后缀
+        for _ in range(3):
+            stripped = _VARIANT_SUFFIX.sub("", cleaned).strip()
+            if stripped == cleaned:
+                break
+            cleaned = stripped
+        if cleaned:
+            families.add(cleaned)
+
+    # 已知的中文字体族优先列出（即使注册表里没有，也让用户看得到缺口）
+    known_cjk = list(_CJK_DISPLAY.keys())
+    installed_lower = {f.lower() for f in families}
+
+    rows = []
+    for family in sorted(families, key=lambda s: (s.lower()[0], s.lower())):
+        zh = _CJK_DISPLAY.get(family)
+        is_cjk = (
+            family in _CJK_FAMILY_EXACT
+            or bool(zh)
+            or any(family.startswith(p) for p in _CJK_FAMILY_PREFIX)
+        )
+        rows.append({
+            "family": family,
+            "label": f"{zh}（{family}）" if zh else family,
+            "cjk": is_cjk,
+            "installed": True,
+        })
+
+    # 补上"常用但本机没装"的中文字体，明确标出来，避免用户在别处拼名字
+    for family in known_cjk:
+        if family.lower() not in installed_lower:
+            rows.append({
+                "family": family,
+                "label": f"{_CJK_DISPLAY[family]}（{family}）",
+                "cjk": True,
+                "installed": False,
+            })
+
+    rows.sort(key=lambda r: (not r["cjk"], r["family"].lower()))
+
+    return {
+        "ok": True,
+        "platform": info["platform"],
+        "count": len(rows),
+        "installedCount": sum(1 for r in rows if r["installed"]),
+        "fonts": rows,
+        "cjkFonts": [r for r in rows if r["cjk"] and r["installed"]],
+        "latinFonts": [r for r in rows if not r["cjk"] and r["installed"]],
+        "missingKnown": [r for r in rows if not r["installed"]],
+        "note": "label 给界面显示，family 是写进 docx 的精确族名（必须用后者）。",
+    }
+
+
+# ── 检查 ──────────────────────────────────────────────────────────────────
 
 
 def _registry_fonts() -> list[dict]:

@@ -30,6 +30,7 @@ Markdown 这一层：模型写正文的能力强于直接吐 OOXML，而排版�
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import unicodedata
@@ -77,6 +78,10 @@ TABLE_DIVIDER = re.compile(r"^\s*\|?[\s:|-]+\|?\s*$")
 IMAGE_LINE = re.compile(r"^\s*!\[(?P<alt>[^\]]*)\]\((?P<src>[^)]+)\)\s*$")
 FOOTNOTE_DEF = re.compile(r"^\s*\[\^(?P<id>[^\]]+)\]:\s*(?P<text>.+)$")
 FOOTNOTE_REF = re.compile(r"\[\^(?P<id>[^\]]+)\]")
+
+# 段落级样式指令：`<!-- style: {"alignment":"center"} -->`
+# 放在某个段落（或标题、列表项）的**上一行**，只对这一块生效，不污染同类段落。
+STYLE_DIRECTIVE = re.compile(r"^\s*<!--\s*style:\s*(\{.*?\})\s*-->\s*$")
 
 
 def set_run_font(run, latin: str, cjk: str, size_pt: float | None = None, bold: bool | None = None) -> None:
@@ -984,6 +989,10 @@ def parse_markdown(text: str) -> tuple[list[tuple[str, object]], dict[str, str]]
     footnotes: dict[str, str] = {}
     lines = text.replace("\r\n", "\n").split("\n")
     i = 0
+    # 段落级样式覆盖：`<!-- style: {...} -->` 作用于紧随其后的那**一个**块。
+    # 用 pending 变量而非给每个块加字段，是为了让 block 结构保持 (kind, payload)
+    # 的二元组 —— 下游二十几处解包都依赖这个形状。
+    pending_style: dict | None = None
     while i < len(lines):
         line = lines[i]
         stripped = line.strip()
@@ -992,10 +1001,37 @@ def parse_markdown(text: str) -> tuple[list[tuple[str, object]], dict[str, str]]
             i += 1
             continue
 
+        # 样式指令独占一行，不产块，只记下待应用
+        style_match = STYLE_DIRECTIVE.match(stripped)
+        if style_match is not None:
+            try:
+                parsed = json.loads(style_match.group(1))
+            except json.JSONDecodeError:
+                print(f"[WARN] 样式指令不是合法 JSON，已忽略：{stripped[:60]}", file=sys.stderr)
+                parsed = None
+            if isinstance(parsed, dict) and parsed:
+                pending_style = parsed
+            i += 1
+            continue
+
+        def _emit(kind: str, payload, *, keep_style: bool = False) -> None:
+            """吐出块；把待应用的样式附加到载荷尾部。
+
+            `keep_style=True` 时不清空 pending（目前未用，留给"一组块共用样式"
+            的扩展）。默认消费掉，保证指令只作用于紧邻的一段。
+            """
+            nonlocal pending_style
+            if pending_style is not None:
+                blocks.append((kind, {"payload": payload, "override": pending_style}))
+                if not keep_style:
+                    pending_style = None
+            else:
+                blocks.append((kind, payload))
+
         if stripped.startswith("#"):
             match = re.match(r"^(#{1,6})\s+(.*)$", stripped)
             if match:
-                blocks.append(("heading", (len(match.group(1)), match.group(2).strip())))
+                _emit("heading", (len(match.group(1)), match.group(2).strip()))
                 i += 1
                 continue
 
@@ -1013,13 +1049,13 @@ def parse_markdown(text: str) -> tuple[list[tuple[str, object]], dict[str, str]]
                     table_rows.append([c.strip() for c in match.group(1).split("|")])
                 i += 1
             if table_rows:
-                blocks.append(("table", table_rows))
+                _emit("table", table_rows)
             continue
 
         # 块级公式：整行 $$...$$，也可能跨多行
         display = extract_display(stripped)
         if display is not None:
-            blocks.append(("math", display))
+            _emit("math", display)
             i += 1
             continue
         if stripped.startswith("$$"):
@@ -1034,13 +1070,13 @@ def parse_markdown(text: str) -> tuple[list[tuple[str, object]], dict[str, str]]
                 i += 1
             content = buffer.replace("$$", "").strip()
             if content != "":
-                blocks.append(("math", content))
+                _emit("math", content)
             continue
 
         # 图片：![说明](路径)
         image_match = IMAGE_LINE.match(stripped)
         if image_match is not None:
-            blocks.append(("image", (image_match.group("src").strip(), image_match.group("alt").strip())))
+            _emit("image", (image_match.group("src").strip(), image_match.group("alt").strip()))
             i += 1
             continue
 
@@ -1053,28 +1089,28 @@ def parse_markdown(text: str) -> tuple[list[tuple[str, object]], dict[str, str]]
 
         # 分隔线 --- / *** / ___（独占一行且至少三个字符）
         if re.fullmatch(r"(?:-{3,}|\*{3,}|_{3,})", stripped):
-            blocks.append(("pagebreak", None))
+            _emit("pagebreak", None)
             i += 1
             continue
 
         unordered = LIST_UNORDERED.match(stripped)
         if unordered:
-            blocks.append(("bullet", unordered.group(1).strip()))
+            _emit("bullet", unordered.group(1).strip())
             i += 1
             continue
 
         ordered = LIST_ORDERED.match(stripped)
         if ordered:
-            blocks.append(("ordered", (ordered.group(1), ordered.group(2).strip())))
+            _emit("ordered", (ordered.group(1), ordered.group(2).strip()))
             i += 1
             continue
 
         if stripped.startswith(">"):
-            blocks.append(("quote", stripped.lstrip(">").strip()))
+            _emit("quote", stripped.lstrip(">").strip())
             i += 1
             continue
 
-        blocks.append(("paragraph", stripped))
+        _emit("paragraph", stripped)
         i += 1
     return blocks, footnotes
 
@@ -1187,13 +1223,34 @@ def check_declared_fonts(styles: dict) -> dict:
     }
 
 
-def _apply_paragraph_style(paragraph, styles: dict, role: str, *, indent: bool | None = None) -> None:
-    """按段落角色应用格式（对齐、行距、间距、缩进）。
+def _apply_paragraph_style(
+    paragraph,
+    styles: dict,
+    role: str,
+    *,
+    indent: bool | None = None,
+    override: dict | None = None,
+) -> None:
+    """按段落角色应用格式（对齐、行距、间距、缩进），并叠加**段落级覆盖**。
 
     `indent` 显式传 False 时强制不首行缩进（题注、列表、公式这些不该缩进的场景）；
     None 表示按角色配置走。
+
+    `override` 来自 Markdown 里的 `<!-- style: {...} -->` 指令，只作用于紧邻的
+    那一个块。用途：某一段需要特殊处理（居中、加大行距、段前分页），而同类
+    其它段落不该跟着变。覆盖是**浅层合并**到该角色配置上的 —— 只改指定的键，
+    其余继承角色默认，所以不会出现"只设了居中却把行距也重置了"。
+
+    支持的字号键：
+    - `fontSizePt`：该段绝对字号（磅），优先级高于角色的 `sizeDelta`；
+      实际渲染时由调用方把字号传给 `add_inline`，因为字号是 run 级属性。
     """
-    section = styles["paragraphs"].get(role) or styles["paragraphs"]["body"]
+    section = dict(styles["paragraphs"].get(role) or styles["paragraphs"]["body"])
+    if isinstance(override, dict) and override:
+        # 只接受段落格式认识的键，防止把 fontSizePt 之类混进 paragraph_format
+        for key, value in override.items():
+            if key in _PARAGRAPH_OVERRIDE_KEYS:
+                section[key] = value
     fmt = paragraph.paragraph_format
 
     align = str(section.get("alignment") or "justify").lower()
@@ -1246,6 +1303,42 @@ def _apply_paragraph_style(paragraph, styles: dict, role: str, *, indent: bool |
         fmt.keep_with_next = True
     if section.get("pageBreakBefore") is True:
         fmt.page_break_before = True
+
+
+# 段落级覆盖允许的键（与 DEFAULT_PARAGRAPHS 的字段对齐 + fontSizePt）。
+# 白名单而非黑名单：override 来自 Markdown，属外部输入，不该能把任意键
+# 塞进 python-docx 的 paragraph_format。
+_PARAGRAPH_OVERRIDE_KEYS = frozenset({
+    "sizeDelta",
+    "fontSizePt",
+    "lineSpacing",
+    "lineSpacingRule",
+    "spaceBeforePt",
+    "spaceAfterPt",
+    "firstLineIndentChars",
+    "leftIndentPt",
+    "rightIndentPt",
+    "hangingIndentPt",
+    "alignment",
+    "bold",
+    "keepWithNext",
+    "pageBreakBefore",
+})
+
+
+def _override_font_size(styles: dict, role: str, override: dict | None) -> float | None:
+    """段落级字号覆盖：返回该段实际字号（磅），没有覆盖返回 None。
+
+    `fontSizePt` 是绝对值，`sizeDelta` 是相对正文字号的偏移。两者都在
+    override 里时以 `fontSizePt` 为准（用户的绝对意图更强）。
+    """
+    if not isinstance(override, dict) or not override:
+        return None
+    if isinstance(override.get("fontSizePt"), (int, float)):
+        return float(override["fontSizePt"])
+    if isinstance(override.get("sizeDelta"), (int, float)):
+        return max(styles["baseSizePt"] + float(override["sizeDelta"]), 5.0)
+    return None
 
 
 def build(project: Path, input_name: str, output_name: str) -> dict:
@@ -1328,6 +1421,14 @@ def build(project: Path, input_name: str, output_name: str) -> dict:
     title_done = False
 
     for kind, payload in blocks:
+        # 段落级样式覆盖：`<!-- style: {...} -->` 让某一块脱离角色样式。
+        # parse_markdown 会把载荷包成 {"payload":…, "override":{…}}，
+        # 这里拆开并把 override 传给该块自己的渲染调用。
+        override: dict = {}
+        if isinstance(payload, dict) and "payload" in payload and "override" in payload:
+            override = payload.get("override") or {}
+            payload = payload.get("payload")
+
         if kind != "ordered":
             numbering_state["index"] = 0
         if kind == "heading":
@@ -1343,12 +1444,22 @@ def build(project: Path, input_name: str, output_name: str) -> dict:
                 set_run_font(run, cfg["latinFont"], cfg["bodyFont"])
             # 文档主标题居中，章节标题靠左 —— 两者共用 level==1 的分支，
             # 所以这里要显式区分：只有"第一个 1 级标题"是文档主标题。
-            if level == 1 and not title_done:
+            is_main_title = level == 1 and not title_done
+            if is_main_title:
                 heading.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
                 heading.paragraph_format.first_line_indent = Pt(0)
                 title_done = True
             elif level == 1:
                 heading.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.LEFT
+
+            # 段落级样式覆盖：标题也能单独调（比如让某一节的标题居中）
+            if override:
+                role_for_override = "title" if is_main_title else f"heading{min(level, 3)}"
+                _apply_paragraph_style(heading, styles, role_for_override, indent=False, override=override)
+                extra_size = _override_font_size(styles, role_for_override, override)
+                if extra_size is not None:
+                    for run in heading.runs:
+                        run.font.size = Pt(extra_size)
             heading_count += 1
             # 目录插在**主标题之后**。草稿自带 `#` 标题时，标题由这里渲染，
             # 所以目录不能提前在循环外插入 —— 否则目录会跑到文档标题前面。
@@ -1357,30 +1468,36 @@ def build(project: Path, input_name: str, output_name: str) -> dict:
                 toc_inserted = True
         elif kind == "paragraph":
             paragraph = document.add_paragraph()
-            set_paragraph_format(paragraph, cfg, indent=True)
-            add_inline(paragraph, payload, cfg, footnotes=footnotes)
+            _apply_paragraph_style(paragraph, styles, "body", indent=True, override=override)
+            size_override = _override_font_size(styles, "body", override)
+            add_inline(paragraph, payload, cfg, footnotes=footnotes, size_pt=size_override)
             paragraph_count += 1
         elif kind == "bullet":
             paragraph = document.add_paragraph(style="List Bullet")
-            set_paragraph_format(paragraph, cfg, indent=False)
-            add_inline(paragraph, payload, cfg, footnotes=footnotes)
+            _apply_paragraph_style(paragraph, styles, "list", indent=False, override=override)
+            add_inline(paragraph, payload, cfg, footnotes=footnotes,
+                       size_pt=_override_font_size(styles, "list", override))
             segment = paragraph.paragraph_format
-            segment.left_indent = Pt(cfg["bodySizePt"] * 2)
+            if not (isinstance(override, dict) and "leftIndentPt" in override):
+                segment.left_indent = Pt(cfg["bodySizePt"] * 2)
         elif kind == "ordered":
             _, ordered_text = payload
             numbering_state["index"] += 1
             numbering_state["active"] = True
             # 用字面量序号 + 悬挂缩进，保证每组列表都从 1 开始（见 _restart_numbering 注释）
             paragraph = document.add_paragraph()
-            set_paragraph_format(paragraph, cfg, indent=False)
+            _apply_paragraph_style(paragraph, styles, "list", indent=False, override=override)
             _restart_numbering(paragraph, numbering_state["index"])
             _ordered_prefix(paragraph, numbering_state["index"], cfg)
-            add_inline(paragraph, ordered_text, cfg, footnotes=footnotes)
+            add_inline(paragraph, ordered_text, cfg, footnotes=footnotes,
+                       size_pt=_override_font_size(styles, "list", override))
         elif kind == "quote":
             paragraph = document.add_paragraph()
-            set_paragraph_format(paragraph, cfg, indent=False)
-            paragraph.paragraph_format.left_indent = Pt(cfg["bodySizePt"] * 2)
-            add_inline(paragraph, payload, cfg, footnotes=footnotes)
+            _apply_paragraph_style(paragraph, styles, "quote", indent=False, override=override)
+            if not (isinstance(override, dict) and "leftIndentPt" in override):
+                paragraph.paragraph_format.left_indent = Pt(cfg["bodySizePt"] * 2)
+            add_inline(paragraph, payload, cfg, footnotes=footnotes,
+                       size_pt=_override_font_size(styles, "quote", override))
         elif kind == "table":
             caption_table += 1
             add_table(
