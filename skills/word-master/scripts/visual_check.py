@@ -154,6 +154,16 @@ def check_line_spacing(page, page_index: int, min_ratio: float) -> list[dict]:
 
     正确的量是**基线到基线**（baseline pitch）：相邻行 bbox 顶部的差。单倍行距约
     1.2×字号，1.5 倍行距约 1.8×。小于 1.05× 才算过紧。
+
+    ⚠ 表格里的"行"不是行距
+    ----------------------
+    PyMuPDF 会把一个表格单元格里的多段文字合并成一个 block，于是"相邻行"可能
+    是**同一行的不同单元格**（表头「丰度(个/kg)」与「污染负荷指数」），它们的
+    bbox 顶部差接近 0，算出来的 ratio 是 0.03×，报"行距过紧 0.3pt"。
+    可表格根本没有行距概念，那是并排文字。
+
+    判别方法：若两行的**水平范围几乎不重叠**，说明它们是并排的（不同列），
+    不是上下相邻的行，跳过。正文的折行必然在同一水平范围内。
     """
     findings = []
     for block in _blocks_of(page):
@@ -163,6 +173,15 @@ def check_line_spacing(page, page_index: int, min_ratio: float) -> list[dict]:
         for prev, cur in zip(lines, lines[1:]):
             if prev["bbox"] is None or cur["bbox"] is None:
                 continue
+
+            # 并排文字（表格不同列）：水平几乎不重叠 → 不是行距问题
+            px0, _, px1, _ = prev["bbox"]
+            cx0, _, cx1, _ = cur["bbox"]
+            horizontal = min(px1, cx1) - max(px0, cx0)
+            narrow = min(px1 - px0, cx1 - cx0)
+            if narrow > 0 and horizontal / narrow < 0.35:
+                continue
+
             pitch = cur["bbox"][1] - prev["bbox"][1]
             size = max(prev["size"], cur["size"])
             if size <= 0 or pitch <= 0:

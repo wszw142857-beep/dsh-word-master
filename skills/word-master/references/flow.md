@@ -147,29 +147,46 @@ final.docx / final.pdf
 
 ### 判据表
 
+**默认开启**（结构性检查，不对内容风格做假设）：
+
 | 检查项 | 严重度 | 判据 |
 |---|---|---|
-| 全角括号 | P0 | 数量必须为 0（可用 `punctuation.halfWidthBracketsOnly: null` 关闭） |
-| 禁用词 | P0 | 各类命中数必须为 0（阈值 `gate.maxBannedHits`） |
+| 全角括号 | P0 | 数量必须为 0 |
 | 缺章节 | P0 | 规格 `sections` 列出的章节都出现 |
-| 章节过少 | P0 | 少于 `gate.minSections`（0 = 不设下限） |
-| 标题缺失 | P0 | 开头出现规格标题（`gate.requireTitle` 可关） |
-| 标题跳级 | P0 | 层级不跳（1→3 算跳；允许数 `gate.maxHeadingJumps`） |
-| 节首句 | P1 | 符合"为了……"句式（方法章、参考文献、附录豁免） |
-| 方法章数值 | P1 | 无裸数字（白名单外） |
-| 结果章重复方法 | P1 | 与结果章有 18 字以上连续重合（`resultsChapter.noRepeatFromMethod`） |
-| 结果章前向引用 | P1 | 引用了题注落在结果章之后的表图号（`noForwardReference`） |
-| 文学化用词 | P1 | 命中 `terminology.avoidLiteraryWords` |
-| 无检验的"显著" | P1 | 用了"显著"但同段没有 p 值/检验等证据 |
-| 缩写未解释 | P1 | 2~6 字母缩写首现未给中文解释 |
-| 引文缺条目 | P1 | 正文 `[n]` 在参考文献表里找不到 |
-| 条目未被引用 | P1 | 参考文献条目正文没引用过 |
-| 编号不连续 | P1 | 参考文献缺号（删条目没重排） |
-| 引用顺序错 | P1 | 顺序编码制下首次引用不是递增 |
-| 缺文献类型标识 | P1 | 条目缺 `[J]/[M]/[D]/[C]/[EB/OL]` |
+| 章节过少 | P0 | 少于 `gate.minSections`（默认 1） |
+| 标题缺失 | P0 | 开头出现规格标题 |
+| 标题跳级 | P0 | 层级不跳（1→3 算跳） |
 
-所有 P0 阈值都来自 `spec.gate`，P1 开关来自偏好。**配置项存在就必须有用** ——
-声明了却不读的旋钮比没有更糟。
+**默认关闭**（需要用户显式开启，因为这些是**写作规范**而非通用规则）：
+
+| 检查项 | 开关 | 判据 |
+|---|---|---|
+| 禁用词 | `bannedPhrases.*` 非空 | 各类命中数 ≤ `gate.maxBannedHits` |
+| 节首句句式 | `sectionOpener.enabled` | 符合指定句式（方法章可豁免） |
+| 方法章数值 | `methodChapter.noConcreteNumbers` | 无裸数字（白名单外） |
+| 结果章重复方法 | `resultsChapter.noRepeatFromMethod` | 18 字以上连续重合 |
+| 结果章前向引用 | `resultsChapter.noForwardReference` | 引用题注在结果章之后的表图号 |
+| 用词黑名单 | `terminology.avoidLiteraryWords` 非空 | 命中即报 |
+| "显著"需检验 | `terminology.significanceNeedsTest` | 同段无 p 值/检验证据 |
+| 缩写首现解释 | `terminology.explainFirstOccurrence` | 2~6 字母缩写首现无中文解释 |
+| 引文对齐 | `citation.style` 非空 | 六类引文问题（见下） |
+
+> 为什么默认关闭：这个插件是通用文档工具。内置一份"标准禁用词表"或"必须这样
+> 写首句"的规则，等于把某个人的写作偏好强加给所有使用者 —— 用户会在毫不知情
+> 的情况下被门禁拦住，而且不知道规则从哪来。所有 P0 阈值都来自 `spec.gate`，
+> 所有语言规则都来自用户配置。
+
+### 引文检查（`citation.style` 开启后）
+
+GB/T 7714 顺序编码制六类核对，全部 P1：
+
+| id | 抓什么 |
+|---|---|
+| `citation-not-in-references` | 正文引了 `[5]` 但文末没有第 5 条 |
+| `reference-not-cited` | 文末有条目但正文从未引用 |
+| `citation-numbering-gap` | 参考文献编号不连续 |
+| `citation-out-of-order` | 首次引用不是递增顺序 |
+| `reference-shape` | 条目缺文献类型标识 `[J]/[M]/[D]` |
 
 ### 退出码
 

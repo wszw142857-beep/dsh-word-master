@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -495,7 +496,13 @@ def _add_field(paragraph, instruction: str, placeholder: str, cfg: dict) -> None
     run._element.append(end)
 
 
-def add_toc(document, cfg: dict, entries: list[tuple[int, str]] | None = None) -> bool:
+def add_toc(
+    document,
+    cfg: dict,
+    entries: list[tuple[int, str]] | None = None,
+    blocks=None,
+    document_cfg: dict | None = None,
+) -> bool:
     """插入目录。
 
     两种形态并存：
@@ -541,7 +548,10 @@ def add_toc(document, cfg: dict, entries: list[tuple[int, str]] | None = None) -
 
     # 域结果区：先放静态条目，Word 更新时会整体替换
     if entries:
-        pages = toc_pages(entries, cfg)
+        page_cfg = dict(cfg)
+        if isinstance(document_cfg, dict):
+            page_cfg["_document"] = document_cfg
+        pages = toc_pages(blocks or [], entries, page_cfg)
         first = True
         for index, (level, text) in enumerate(entries):
             target = paragraph if first else document.add_paragraph()
@@ -578,28 +588,70 @@ def styles_indent(level: int) -> float:
     return max(0.0, (level - 1) * 18.0)
 
 
-def toc_pages(entries: list[tuple[int, str]], cfg: dict) -> dict[int, int]:
+def toc_pages(blocks, entries: list[tuple[int, str]], cfg: dict) -> dict[int, int]:
     """估算每个目录条目所在的页码。
 
-    为什么是估算而不是精确值
-    ------------------------
-    精确页码只能由排版引擎算出来，而这个脚本在排版之前运行。Word 打开文档时会
-    用自己的结果替换整个域（`w:fldChar begin/separate/end` 之间的内容就是"缓存
-    值"），所以这里填的是**占位用的合理值**：让渲染预览里能看到页码列，而不是
-    一片空白。
+    为什么是估算
+    ------------
+    精确页码只能由排版引擎算出来，而本脚本在排版之前运行。Word 打开文档时会用
+    自己的结果替换整个域（`w:fldChar begin/separate/end` 之间的内容就是"缓存
+    值"），所以这里填的是**占位用的合理值**。
 
-    估算规则：正文从第 2 页开始（第 1 页是标题 + 目录），每约 22 行算一页。
+    但"合理"不等于"全部填 2"。早期版本按固定行数递增，结果 20 个条目全显示
+    第 2 页 —— 目录页上满屏都是"....2"，一眼就是假的，比留空更难看。
+
+    现在的做法：按每节的**正文体量**推算它落在第几页。
+    - 正文从第 2 页开始（第 1 页是标题 + 目录）；
+    - 按每页可容纳的字符数（从版心尺寸与字号估算）累计；
+    - 标题本身占约 2 行。
     """
+    doc_cfg = cfg.get("_document") or {}
+    margin = doc_cfg.get("marginCm") or {}
+    page_w = doc_cfg.get("pageWidthCm") or 21.0
+    page_h = doc_cfg.get("pageHeightCm") or 29.7
+    left = margin.get("left") or 3.17
+    right = margin.get("right") or 3.17
+    top = margin.get("top") or 2.54
+    bottom = margin.get("bottom") or 2.54
+
+    base_size = float(cfg.get("bodySizePt") or 12)
+    line_spacing = float(cfg.get("lineSpacing") or 1.5)
+
+    usable_h = max(float(page_h) - float(top) - float(bottom), 5.0)
+    line_h = base_size * 1.2 * line_spacing / 72 * 2.54  # 行高（cm）
+    lines_per_page = max(int(usable_h / line_h), 8)
+
+    usable_w = max(float(page_w) - float(left) - float(right), 5.0)
+    # 中文按字宽≈字号估算每行字数
+    chars_per_line = max(int(usable_w / (base_size / 72 * 2.54)), 10)
+    chars_per_page = lines_per_page * chars_per_line
+
+    # 统计每个标题之后到下一个标题之前的字符数
+    heading_texts = {text for _level, text in entries}
+    section_chars: dict[str, int] = {}
+    current = None
+    for kind, payload in blocks:
+        if kind == "heading":
+            level, text = payload
+            if level <= 3:
+                current = text if text in heading_texts else None
+                if current is not None:
+                    section_chars.setdefault(current, 0)
+                    section_chars[current] += chars_per_line * 2  # 标题占两行
+                continue
+        if current is not None:
+            text = payload if isinstance(payload, str) else ""
+            section_chars[current] += len(text)
+
     pages: dict[int, int] = {}
     page = 2
-    lines_on_page = 0
-    for index, (level, text) in enumerate(entries):
+    consumed = 0
+    for index, (_level, text) in enumerate(entries):
         pages[index] = page
-        # 一级标题略微多占行数，二级/三级各占一行
-        lines_on_page += 3 if level == 1 else 1
-        if lines_on_page >= 22:
+        consumed += section_chars.get(text, chars_per_page // 4)
+        while consumed > chars_per_page:
+            consumed -= chars_per_page
             page += 1
-            lines_on_page = 0
     return pages
 
 
@@ -654,16 +706,130 @@ def set_three_line_borders(table, table_cfg: dict | None = None) -> None:
             tc_pr.append(tc_borders)
 
 
+def body_width_cm(styles: dict) -> float:
+    """版心宽度（厘米）：页宽减去左右页边距。
+
+    表格按这个宽度分配列宽。写死 14.6 会在用户改页边距或换成 A4 横排后
+    算错，列宽分配自然也就错了。
+    """
+    doc_cfg = styles.get("document") or {}
+    width = doc_cfg.get("pageWidthCm")
+    width = float(width) if isinstance(width, (int, float)) else 21.0
+    margins = doc_cfg.get("marginCm") or {}
+    left = margins.get("left")
+    right = margins.get("right")
+    left = float(left) if isinstance(left, (int, float)) else 3.17
+    right = float(right) if isinstance(right, (int, float)) else 3.17
+    usable = width - left - right
+    # 减去单元格左右内边距的余量，避免刚好卡住导致折行
+    return max(usable - 0.4, 4.0)
+
+
+def _column_widths(rows: list[list[str]], columns: int, available_cm: float) -> list[float]:
+    """按各列内容的显示宽度分配列宽（厘米）。
+
+    为什么要自己算
+    --------------
+    python-docx 生成的表默认**等分列宽**。于是 5 列表格里的长表头（如
+    「潜在生态风险指数」）被硬塞进 1/5 页宽，只能折行 —— 表头因此变成两行，
+    行高塌缩，视觉判据会把它报成"行距过紧 0.3pt"。看渲染图才知道真因是折行。
+
+    算法：用**显示宽度**（中文按 2、西文按 1）估算各列期望占比，按版心宽度分配，
+    并给每列设下限，避免窄列被压成竖排。上限 34 个半角宽，防止某列一句话吃光宽度。
+    """
+    if columns <= 0 or available_cm <= 0:
+        return []
+
+    def display_width(value: str) -> int:
+        total = 0
+        for ch in value:
+            total += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        return total
+
+    desired: list[float] = []
+    for index in range(columns):
+        widest = 0
+        for row in rows:
+            cell = row[index] if index < len(row) else ""
+            widest = max(widest, min(display_width(cell.strip()), 34))
+        desired.append(max(widest, 6))
+
+    total = sum(desired) or 1
+    min_cm = 1.6
+    widths = [max(available_cm * d / total, min_cm) for d in desired]
+
+    overflow = sum(widths) - available_cm
+    if overflow > 0:
+        shrinkable = [max(w - min_cm, 0.0) for w in widths]
+        capacity = sum(shrinkable)
+        if capacity > 0:
+            widths = [w - overflow * s / capacity for w, s in zip(widths, shrinkable)]
+    return widths
+
+
+def _apply_column_widths(table, widths: list[float]) -> None:
+    """把列宽同时写进三处，缺一处都会被 Word/LO 忽略。
+
+    python-docx 的 `cell.width` 只写 `w:tcW`，而表格布局真正的依据是
+    `w:tblGrid/w:gridCol` 与 `w:tblW`：
+
+    - `w:tblW`     整表宽度（固定布局下必须给 dxa 值）
+    - `w:tblGrid`  每列的基准宽度数组
+    - `w:tcW`      每个单元格的宽度（视觉上的最终依据）
+
+    只设 `cell.width` 时，LibreOffice 会退回按内容自动布局，于是长表头仍然
+    折行 —— 表现就是"设了没用"。三处一起写才生效。
+    """
+    from docx.shared import Cm as _Cm
+
+    total_twips = 0
+    for width in widths:
+        total_twips += int(width * 566.93)  # 1 cm ≈ 566.93 twips
+
+    tbl_pr = table._tbl.tblPr
+    # 1) 整表宽度 + 固定布局
+    for existing in tbl_pr.findall(qn("w:tblW")):
+        tbl_pr.remove(existing)
+    tbl_w = OxmlElement("w:tblW")
+    tbl_w.set(qn("w:w"), str(total_twips))
+    tbl_w.set(qn("w:type"), "dxa")
+    tbl_pr.append(tbl_w)
+
+    for existing in tbl_pr.findall(qn("w:tblLayout")):
+        tbl_pr.remove(existing)
+    layout = OxmlElement("w:tblLayout")
+    layout.set(qn("w:type"), "fixed")
+    tbl_pr.append(layout)
+
+    # 2) 列宽数组
+    grid = table._tbl.find(qn("w:tblGrid"))
+    if grid is not None:
+        for existing in list(grid):
+            grid.remove(existing)
+        for width in widths:
+            col = OxmlElement("w:gridCol")
+            col.set(qn("w:w"), str(int(width * 566.93)))
+            grid.append(col)
+
+    # 3) 每个单元格
+    for c_index, width in enumerate(widths):
+        if c_index >= len(table.columns):
+            break
+        for row_obj in table.rows:
+            row_obj.cells[c_index].width = _Cm(width)
+
+
 def add_table(
     document,
     rows: list[list[str]],
     cfg: dict,
     caption: str | None = None,
     table_cfg: dict | None = None,
+    available_cm: float = 14.6,
 ) -> None:
     """按 Markdown 表格数据建表。
 
-    题注放在**表格上方**（GB/T 7714 与国内公文惯例都是表题在上、图题在下）。
+    题注放在**表格上方**（国内公文与多数期刊惯例都是表题在上、图题在下）。
     边框、底色、单元格边距、数字对齐全部来自 `tables` 配置。
     """
     if not rows:
@@ -675,7 +841,14 @@ def add_table(
     columns = max(len(r) for r in rows)
     table = document.add_table(rows=len(rows), cols=columns)
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
-    table.autofit = tcfg.get("autoFit", True)
+
+    # 按内容分配列宽，避免长表头折行（见 _column_widths 的说明）
+    widths = _column_widths(rows, columns, available_cm)
+    if widths and tcfg.get("autoFit", True) is not False:
+        table.autofit = False
+        _apply_column_widths(table, widths)
+    else:
+        table.autofit = True
 
     header_fill = hex_to_rgb(tcfg.get("headerFill"))
     header_bold = tcfg.get("headerBold", True)
@@ -1143,7 +1316,7 @@ def build(project: Path, input_name: str, output_name: str) -> dict:
     # 早期版本无条件在循环外插目录，结果目录跑到了文档标题前面。
     toc_inserted = False
     if toc_wanted and title != "" and not has_own_title:
-        add_toc(document, cfg, toc_entries)
+        add_toc(document, cfg, toc_entries, blocks, styles["document"])
         toc_inserted = True
 
     # 有序列表编号状态：遇到非列表块就把计数清零，让每个列表块从 1 开始。
@@ -1180,7 +1353,7 @@ def build(project: Path, input_name: str, output_name: str) -> dict:
             # 目录插在**主标题之后**。草稿自带 `#` 标题时，标题由这里渲染，
             # 所以目录不能提前在循环外插入 —— 否则目录会跑到文档标题前面。
             if toc_wanted and not toc_inserted and level == 1:
-                add_toc(document, cfg, toc_entries)
+                add_toc(document, cfg, toc_entries, blocks, styles["document"])
                 toc_inserted = True
         elif kind == "paragraph":
             paragraph = document.add_paragraph()
@@ -1210,7 +1383,13 @@ def build(project: Path, input_name: str, output_name: str) -> dict:
             add_inline(paragraph, payload, cfg, footnotes=footnotes)
         elif kind == "table":
             caption_table += 1
-            add_table(document, payload, cfg, table_cfg=styles["tables"])
+            add_table(
+                document,
+                payload,
+                cfg,
+                table_cfg=styles["tables"],
+                available_cm=body_width_cm(styles),
+            )
             table_count += 1
         elif kind == "math":
             add_display_math(document, payload, cfg)

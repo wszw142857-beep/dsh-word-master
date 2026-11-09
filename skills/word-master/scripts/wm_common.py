@@ -26,42 +26,63 @@ from typing import Any
 
 # 内置默认偏好。必须与 lib/preferences.js 的 DEFAULT_PREFERENCES 保持一致 ——
 # 两处不一致会导致"注入给模型看的"和"质检门实际查的"不是同一套规则。
+#
+# ⚠ 设计原则：**默认不替用户做语言判断**
+# -------------------------------------
+# 这是一个通用文档工具，不是某个人或某个学科的写作规范。任何"具体词表"
+# （禁用词、文学化词、节首句句式、引文格式）都属于**用户偏好**，默认必须为空
+# 或关闭。否则质检门会拿用户从未配置过的规则去拦他的文档 —— 那不是检查，
+# 是越权。
+#
+# 所以下面这些开关的默认值全部为 False / 空：
+#   sectionOpener.enabled            节首句句式检查
+#   bannedPhrases.*                  四类禁用词表
+#   methodChapter.noConcreteNumbers  方法章数值检查
+#   resultsChapter.*                 结果章写法检查
+#   terminology.*                    术语与用词检查
+#   citation.style                   引文格式检查
+#
+# 它们仍然完整保留，用户想用就一条 word_pref set 打开。默认只保留**纯粹
+# 结构性**的检查（全角括号、标题层级、章节缺失），因为这些不对内容风格做
+# 任何假设。
 DEFAULT_PREFERENCES: dict[str, Any] = {
     "punctuation": {"halfWidthBracketsOnly": True},
+    # 禁用词表默认为空：词表内容因语言、学科、期刊要求差异极大，
+    # 内置一份"标准"词表等于把自己的偏好强加给所有用户。
     "bannedPhrases": {
-        "defensive": ["不能", "不宜", "不应", "并非", "无法", "缺乏", "不代表", "不等于"],
-        "delivery": ["待补", "待核", "待定", "待授权", "台账", "核对状态", "证据缺口", "占位", "工作稿", "候选版"],
-        "meta": ["需要说明的是", "上述份额分别对应", "以便读者", "本文不再重复"],
-        "process": ["经核实", "逐条记录", "纳入N条记录"],
+        "defensive": [],
+        "delivery": [],
+        "meta": [],
+        "process": [],
     },
     "paragraph": {
-        "oneTopicPerParagraph": True,
-        "mergeAdjacentShortParagraphs": True,
-        "progression": "给结果 → 说不确定性 → 给判断",
+        "oneTopicPerParagraph": None,
+        "mergeAdjacentShortParagraphs": None,
+        "progression": None,
     },
     "sectionOpener": {
-        "enabled": True,
-        "pattern": "为了 + 本节要解决的问题,需要 + 相应动作",
+        "enabled": False,
+        "pattern": "",
         "methodChapterExempt": True,
     },
     "methodChapter": {
-        "noConcreteNumbers": True,
-        "keepOnly": ["公式常数", "术语内数字（HC5/EC50）", "引用年份", "表图号"],
+        "noConcreteNumbers": False,
+        "keepOnly": [],
         "allowSimulationSettings": True,
-        "noTablePointers": True,
-        "keepFormulaExplanations": True,
-        "noOpenerSentence": True,
+        "noTablePointers": None,
+        "keepFormulaExplanations": None,
+        "noOpenerSentence": None,
     },
     "resultsChapter": {
-        "noForwardReference": True,
-        "noRepeatFromMethod": True,
-        "oneNumberPerExperiment": True,
+        "noForwardReference": False,
+        "noRepeatFromMethod": False,
+        "oneNumberPerExperiment": None,
     },
     "terminology": {
-        "plainLanguage": True,
-        "avoidLiteraryWords": ["时机", "历程", "特征", "相对"],
-        "significanceNeedsTest": True,
-        "explainFirstOccurrence": True,
+        "plainLanguage": None,
+        "avoidLiteraryWords": [],
+        "significanceNeedsTest": False,
+        "explainFirstOccurrence": False,
     },
     "formatting": {
         "bodyFont": "宋体",
@@ -72,7 +93,9 @@ DEFAULT_PREFERENCES: dict[str, Any] = {
         "marginCm": {"top": 2.54, "bottom": 2.54, "left": 3.17, "right": 3.17},
         "headingStyleBuiltin": True,
     },
-    "citation": {"style": "GB/T 7714", "numbering": "顺序编码制"},
+    # 引文格式默认不检查：GB/T 7714 只是众多规范之一（APA、IEEE、Chicago…），
+    # 用户没说要查就不该查。
+    "citation": {"style": "", "numbering": ""},
     "autoInjection": {"enabled": True, "maxChars": 4000},
     "notes": [],
 }

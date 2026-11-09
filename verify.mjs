@@ -531,6 +531,99 @@ if (python !== undefined) {
 	} catch (error) {
 		check('WARN', '重叠判据两向验证', String(error?.message ?? error).slice(0, 160));
 	}
+
+	// 默认状态必须**不触发任何语言类检查**。
+	// 这是一个通用文档工具：用户没配过禁用词、没配过用词黑名单、没要求节首句，
+	// 质检门就不该拿维护者个人的写作规范去拦他的文档。默认只保留结构性检查。
+	try {
+		const neutralProbe = [
+			'import json,sys',
+			'sys.path.insert(0, sys.argv[1])',
+			'from wm_common import DEFAULT_PREFERENCES as D',
+			'import wm_checks',
+			'blocks = [',
+			"    {'kind':'heading','level':1,'text':'说明书','line':1},",
+			"    {'kind':'heading','level':2,'text':'概述','line':3},",
+			"    {'kind':'paragraph','level':None,'text':'本设备无法在高温环境使用，特征参数见表2。','line':4},",
+			"]",
+			"r = wm_checks.run_all(blocks, preferences=D, spec={'title':'说明书'}, gate_cfg={})",
+			'triggered = [f["id"] for f in r["p0"] + r["p1"]]',
+			'print(json.dumps({"verdict": r["verdict"], "triggered": triggered}, ensure_ascii=True))',
+		].join('\n');
+		const { stdout } = await run(python, ['-c', neutralProbe, pyDir], {
+			timeout: 30000,
+			env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+		});
+		const neutral = JSON.parse(stdout.trim());
+		// 这段文字含"无法"与"特征"，若默认仍内置词表就会被报出来
+		check(
+			Array.isArray(neutral.triggered) && neutral.triggered.length === 0 ? 'PASS' : 'FAIL',
+			'默认不触发语言检查',
+			neutral.triggered.length === 0 ? '干净（无内置词表）' : `触发了 ${neutral.triggered.join(', ')}`,
+		);
+
+		// 但能力必须还在：用户显式打开禁用词表后必须能拦住
+		const optInProbe = [
+			'import json,sys,copy',
+			'sys.path.insert(0, sys.argv[1])',
+			'from wm_common import DEFAULT_PREFERENCES as D',
+			'import wm_checks',
+			'P = copy.deepcopy(D)',
+			"P['bannedPhrases']['defensive'] = ['无法']",
+			'blocks = [',
+			"    {'kind':'heading','level':1,'text':'说明书','line':1},",
+			"    {'kind':'heading','level':2,'text':'概述','line':3},",
+			"    {'kind':'paragraph','level':None,'text':'本设备无法在高温环境使用。','line':4},",
+			"]",
+			"r = wm_checks.run_all(blocks, preferences=P, spec={'title':'说明书'}, gate_cfg={})",
+			'print(json.dumps([f["id"] for f in r["p0"] + r["p1"]], ensure_ascii=True))',
+		].join('\n');
+		const optIn = await run(python, ['-c', optInProbe, pyDir], {
+			timeout: 30000,
+			env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+		});
+		const optIds = JSON.parse(optIn.stdout.trim());
+		check(
+			Array.isArray(optIds) && optIds.some((id) => String(id).startsWith('banned-')) ? 'PASS' : 'FAIL',
+			'显式开启后规则仍有效',
+			Array.isArray(optIds) && optIds.length > 0 ? optIds.join(', ') : '开启后没有触发（能力丢失）',
+		);
+	} catch (error) {
+		check('WARN', '默认不触发语言检查', String(error?.message ?? error).slice(0, 160));
+	}
+
+	// 公式里的大型运算符不得留下纯空白 run。
+	// LibreOffice 会把 `<m:t> </m:t>` 渲染成方框（□），看起来像公式损坏；
+	// 根因是 `\prod_{i=1}^{n} CF_i` 的操作数没花括号时只读了一个字符（=空格）。
+	try {
+		const naryProbe = [
+			'import json,sys,re',
+			'sys.path.insert(0, sys.argv[1])',
+			'from omml import latex_to_omml',
+			'cases = [r"\\prod_{i=1}^{n} CF_i", r"\\sum_{i=1}^{n} T_i \\cdot CF_i", r"\\int_0^1 x^2 dx"]',
+			'out = []',
+			'for latex in cases:',
+			'    xml = latex_to_omml(latex)',
+			'    body = re.search(r"<m:e>(.*?)</m:e>", xml, re.S)',
+			'    out.append({',
+			'        "latex": latex,',
+			'        "blankRun": "<m:t> </m:t>" in xml,',
+			'        "emptyOperand": bool(body) and body.group(1).strip() == "",',
+			'    })',
+			'print(json.dumps(out, ensure_ascii=True))',
+		].join('\n');
+		const { stdout } = await run(python, ['-c', naryProbe, pyDir], {
+			timeout: 30000,
+			env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+		});
+		const naryCases = JSON.parse(stdout.trim());
+		const blank = naryCases.filter((c) => c.blankRun);
+		const empty = naryCases.filter((c) => c.emptyOperand);
+		check(blank.length === 0 ? 'PASS' : 'FAIL', '公式无空白 run', blank.length === 0 ? `${naryCases.length} 个用例干净` : `${blank.length} 个含 <m:t> </m:t>`);
+		check(empty.length === 0 ? 'PASS' : 'FAIL', 'nary 操作数非空', empty.length === 0 ? '全部有内容' : `${empty.length} 个操作数为空`);
+	} catch (error) {
+		check('WARN', '公式无空白 run', String(error?.message ?? error).slice(0, 160));
+	}
 }
 
 // ── 5. 发布卫生 ────────────────────────────────────────────────────────────

@@ -46,9 +46,37 @@ metadata:
 > ## 🔌 与通用写作习惯的关系
 >
 > - 本 skill 是**项目专属工作流**，不是通用写作助手。
-> - 不要默认套用"总-分-总""每节三段""先写摘要再写正文"这类通用套路 —— 结构与
->   推进方式以**用户冻结的规格**和**已注入的偏好**为准。
-> - 与通用写作习惯冲突时，遵循本 skill，除非用户明确说否则。
+> - **默认不带任何语言偏好**：没有内置禁用词表、没有词表黑名单、没有"必须某种
+>   句式"的要求、不默认检查引文格式。这是通用文档工具，不能把某个人或某个学科
+>   的写作规范强加给使用者。
+> - 默认只做**结构性**检查：全角括号、标题层级、章节覆盖。这些不对内容风格做
+>   任何假设。
+> - 用户显式要求某类规范时，用 `word_pref action=set` 把规则打开，之后质检门
+>   才会真的查。**不要在用户没要求的情况下自行套用写作规范。**
+> - 结构与推进方式以**用户冻结的规格**为准，不要套用"总-分-总""每节三段"这类
+>   模板。
+
+## 偏好默认值一览
+
+| 项 | 默认 | 说明 |
+|---|---|---|
+| `punctuation.halfWidthBracketsOnly` | 开 | 结构性问题，无语言倾向 |
+| `bannedPhrases.*` | **空** | 禁用词表因语言/学科/期刊而异 |
+| `sectionOpener.enabled` | **关** | "每节首句统一句式"属个人风格 |
+| `methodChapter.noConcreteNumbers` | **关** | 只在学术写作场景有意义 |
+| `resultsChapter.*` | **关** | 同上 |
+| `terminology.avoidLiteraryWords` | **空** | 用词偏好因人而异 |
+| `terminology.significanceNeedsTest` | **关** | 统计写作规范 |
+| `citation.style` | **空** | GB/T 7714 只是众多规范之一 |
+| `formatting.*` | 宋体/小四/1.5 倍 | 版式是**渲染参数**，不是内容规范 |
+
+要启用任何一项：
+
+```
+word_pref { action: "set", patch: { "bannedPhrases": { "defensive": ["不能", "无法"] } } }
+word_pref { action: "set", patch: { "sectionOpener": { "enabled": true, "pattern": "为了 + 问题,需要 + 动作" } } }
+word_pref { action: "set", patch: { "citation": { "style": "GB/T 7714", "numbering": "顺序编码制" } } }
+```
 
 ## 硬性加载顺序
 

@@ -49,6 +49,18 @@ SYMBOLS = {
     "sqrt": "√", "angle": "∠", "degree": "°", "circ": "∘",
 }
 
+# 间距类命令：在公式里就是空白。Word 的 OMML 没有 `\quad` 的等价节点，
+# 用全角空格近似视觉效果（普通空格在 OMML 里常被折叠，全角空格不会）。
+SPACERS = {
+    "quad": "\u2003",
+    "qquad": "\u2003\u2003",
+    "thinspace": "\u2009",
+    "enspace": "\u2002",
+    "medspace": "\u2005",
+    "thickspace": "\u2004",
+    " ": " ",
+}
+
 # 需要转义的 XML 字符
 XML_ESCAPE = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}
 
@@ -123,11 +135,29 @@ def _nary(char: str, lower: str, upper: str, body: str) -> str:
     if upper == "":
         props += '<m:supHide m:val="1"/>'
     props += "</m:naryPr>"
-    # 被积式开头的空白要剥掉：`\int_0^1 x^2 dx` 解析出的 body 以空格起头，
-    # 生成 `<m:t> </m:t>` 后 LibreOffice 会把它渲染成一个方框（缺口字），
-    # 看起来像公式损坏。空白在这里没有语义，直接去掉最安全。
-    body = body.lstrip()
+
+    # 清掉被运算式里**纯空白**的 run。
+    # LibreOffice 会把 `<m:r><m:t> </m:t></m:r>` 渲染成一个方框（缺字占位），
+    # 看起来像公式损坏；Word 则直接忽略它。既然 Word 里没有视觉意义，
+    # 就不该留着一个只在 LO 里显形的垃圾节点。
+    body = _strip_blank_runs(body)
     return f"<m:nary>{props}<m:sub>{lower}</m:sub><m:sup>{upper}</m:sup><m:e>{body}</m:e></m:nary>"
+
+
+def _strip_blank_runs(fragment: str) -> str:
+    """删除只包含空白的 `<m:r>…</m:r>` 节点。"""
+    import re as _re
+
+    def _drop(match: "re.Match[str]") -> str:
+        inner = match.group(0)
+        text_match = _re.search(r"<m:t[^>]*>(.*?)</m:t>", inner, _re.DOTALL)
+        if text_match is None:
+            return inner
+        if text_match.group(1).strip() == "":
+            return ""
+        return inner
+
+    return _re.sub(r"<m:r>.*?</m:r>", _drop, fragment, flags=_re.DOTALL)
 
 
 def _read_group(text: str, start: int) -> tuple[str, int]:
@@ -146,6 +176,28 @@ def _read_group(text: str, start: int) -> tuple[str, int]:
             if depth == 0:
                 return text[start + 1:index], index + 1
     return text[start + 1:], len(text)
+
+
+def _read_nary_operand(text: str, start: int) -> tuple[str, int]:
+    """读取大型运算符的被运算式。
+
+    与 `_read_group` 的差别
+    -----------------------
+    `\\sum_{i=1}^{n} CF_i` 这类写法里，被加式**没有花括号**，按 LaTeX 语义它是
+    "运算符后直到同级结束"的全部内容。早期直接复用 `_read_group`，没有花括号时
+    它只读**一个字符** —— 而那个字符恰好是空格，于是 `<m:e>` 里只有一个空白
+    run，LibreOffice 把它渲染成方框（□），而真正的 `CF_i` 掉到 nary 外面，
+    与求和号脱开，视觉上像是公式坏了。
+
+    这里的行为：
+    - 有 `{...}` 就整组取；
+    - 否则一直取到字符串末尾（调用方会给一个表达式范围内的子串）。
+    """
+    if start >= len(text):
+        return "", start
+    if text[start] == "{":
+        return _read_group(text, start)
+    return text[start:], len(text)
 
 
 def _parse(text: str) -> str:
@@ -187,7 +239,10 @@ def _parse(text: str) -> str:
                         lower = _parse(group)
                     else:
                         upper = _parse(group)
-                body, i = _read_group(text, i)
+                # 吃掉运算符与操作数之间的空白
+                while i < len(text) and text[i] == " ":
+                    i += 1
+                body, i = _read_nary_operand(text, i)
                 out.append(_nary(char, lower, upper, _parse(body)))
                 continue
 
@@ -197,6 +252,13 @@ def _parse(text: str) -> str:
                 continue
 
             if name in ("left", "right"):
+                continue
+
+            # 间距类命令：`\quad` / `\qquad` 等在正文公式里就是空白，
+            # 直接吃掉即可。早期把它们当未知命令，会往公式里写进字面量
+            # "\quad" —— 渲染出来是一段乱码，比丢掉间距糟糕得多。
+            if name in SPACERS:
+                out.append(_run(SPACERS[name]))
                 continue
 
             if name in SYMBOLS:
